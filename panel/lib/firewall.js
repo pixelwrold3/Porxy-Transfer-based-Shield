@@ -151,80 +151,85 @@ class FirewallManager {
         await runCmd('nft', ['add', 'chain', 'inet', this.table, chainName]);
       }
 
-      // Build rules inside sub-chain
-      // 1. Established/related always allowed
-      await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'ct', 'state', 'established,related', 'accept']);
-      // 2. Temp-banned violators dropped
-      await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'ip', 'saddr', `@${s.ban4}`, 'drop']);
-      await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'ip6', 'saddr', `@${s.ban6}`, 'drop']);
-
-      // 3. Whitelisted IPs with per-IP rate limit + max concurrent TCP connections
+      // Build rules strictly scoped to ONLY the configured running ports.
+      // No other port on the host (SSH, panel, plugin API, etc.) is ever touched.
       const rateLimit = config.rateLimitPerIp;
       const burst = String(config.rateLimitBurst);
       const maxConn = String(config.maxConnPerIp);
 
       for (const port of tcpPorts) {
-        // IPv4: check allowlist -> enforce concurrent conn limit -> enforce rate limit (temp ban on flood) -> accept
+        const p = String(port);
+        // 1. Established/related on this running port always allowed
+        await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', p, 'ct', 'state', 'established,related', 'accept']);
+        // 2. Temp-banned violators dropped ONLY on this running port
+        await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', p, 'ip', 'saddr', `@${s.ban4}`, 'drop']);
+        await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', p, 'ip6', 'saddr', `@${s.ban6}`, 'drop']);
+
+        // 3. IPv4: allowlist -> concurrent conn limit -> rate limit (temp ban on flood) -> accept
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'tcp', 'dport', String(port),
+          'tcp', 'dport', p,
           'ip', 'saddr', `@${s.allow4}`,
           'ct', 'count', 'over', maxConn, 'drop',
         ]);
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'tcp', 'dport', String(port),
+          'tcp', 'dport', p,
           'ip', 'saddr', `@${s.allow4}`,
           'limit', 'rate', 'over', rateLimit, 'burst', burst, 'packets',
           'add', `@${s.ban4}`, '{', 'ip', 'saddr', 'timeout', banTimeout, '}', 'drop',
         ]);
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'tcp', 'dport', String(port),
+          'tcp', 'dport', p,
           'ip', 'saddr', `@${s.allow4}`, 'accept',
         ]);
 
-        // IPv6
+        // 4. IPv6: allowlist -> concurrent conn limit -> rate limit (temp ban on flood) -> accept
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'tcp', 'dport', String(port),
+          'tcp', 'dport', p,
           'ip6', 'saddr', `@${s.allow6}`,
           'ct', 'count', 'over', maxConn, 'drop',
         ]);
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'tcp', 'dport', String(port),
+          'tcp', 'dport', p,
           'ip6', 'saddr', `@${s.allow6}`,
           'limit', 'rate', 'over', rateLimit, 'burst', burst, 'packets',
           'add', `@${s.ban6}`, '{', 'ip6', 'saddr', 'timeout', banTimeout, '}', 'drop',
         ]);
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'tcp', 'dport', String(port),
+          'tcp', 'dport', p,
           'ip6', 'saddr', `@${s.allow6}`, 'accept',
         ]);
 
-        // Default DROP on this running port
+        // 5. Default DROP on this running port only
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'tcp', 'dport', String(port), 'drop',
+          'tcp', 'dport', p, 'drop',
         ]);
       }
 
       for (const port of udpPorts) {
+        const p = String(port);
+        await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', p, 'ct', 'state', 'established,related', 'accept']);
+        await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', p, 'ip', 'saddr', `@${s.ban4}`, 'drop']);
+        await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', p, 'ip6', 'saddr', `@${s.ban6}`, 'drop']);
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'udp', 'dport', String(port),
+          'udp', 'dport', p,
           'ip', 'saddr', `@${s.allow4}`, 'accept',
         ]);
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'udp', 'dport', String(port),
+          'udp', 'dport', p,
           'ip6', 'saddr', `@${s.allow6}`, 'accept',
         ]);
         await runCmd('nft', [
           'add', 'rule', 'inet', this.table, chainName,
-          'udp', 'dport', String(port), 'drop',
+          'udp', 'dport', p, 'drop',
         ]);
       }
 
