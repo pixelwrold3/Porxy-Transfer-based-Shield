@@ -97,5 +97,5 @@ Drop the **same JAR** into `plugins/` on both your **`mainproxy`** and **`backen
 1. Player finishes JPremium login on `mainproxy` and enters `lobby` (`auth-passed-servers`).
 2. `mainproxy` plugin pushes `{ uuid, username, ip }` directly to `backendproxy` plugin over its allocated `plugin-port`.
 3. `backendproxy` plugin whitelists `{ uuid, username, ip }` locally and tells the local Web Panel (`PLUGIN_PORT`) to kernel-whitelist `ip` on the configured running port(s).
-4. Player runs `/backendproxy` (or `/practice`) → transfers to `backendproxy` (with configurable `grace-seconds`, default `3s`, keeping the IP & UID whitelisted during the disconnect/reconnect gap).
+4. Player runs `/transfer` (or `/transfer <backend-name>`) → transfers to `backendproxy` (with configurable `grace-seconds`, default `5s`, keeping the IP & UID whitelisted during the disconnect/reconnect gap).
 5. Both plugins continuously verify player presence with each other. Only when the player is absent from **both** proxies (and no other player shares that IP) are both the UID and kernel IP removed.
