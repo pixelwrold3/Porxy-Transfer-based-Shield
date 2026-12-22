@@ -118,11 +118,11 @@ public class BackendProxyHandler {
 
         if (!config.hasConfiguredSecret()) return;
 
-        // Match exact (ip + username) OR (ip + uuid) in local whitelist
+        // 1) Check local whitelist first (matches IP + username/uuid, or username/uuid behind Docker/NAT)
         PlayerEntry matched = findAllowedEntry(ip, username, uuid);
 
-        // Fallback: ask local Web Panel (<1ms on 127.0.0.1) in case direct peer-to-peer port was blocked/unreachable
-        if (matched == null && ip != null) {
+        // 2) Fallback: ask local Web Panel (<1ms on 127.0.0.1) in case direct peer-to-peer port was blocked/unreachable
+        if ((matched == null || matched.usedOnBackend) && ip != null) {
             JsonObject panelRes = panel.verifyPlayer(ip, username, uuid);
             if (panelRes != null && panelRes.has("allowed") && panelRes.get("allowed").getAsBoolean()) {
                 JsonObject e = panelRes.has("entry") && panelRes.get("entry").isJsonObject()
@@ -130,24 +130,24 @@ public class BackendProxyHandler {
                 String eUuid = (e != null && e.has("uuid")) ? e.get("uuid").getAsString() : uuid;
                 String eUser = (e != null && e.has("username")) ? e.get("username").getAsString() : username;
                 matched = new PlayerEntry(eUuid, eUser, ip, "mainproxy");
+                matched.usedOnBackend = false;
                 whitelist.put(matched.uuid, matched);
                 if (config.debug) {
-                    logger.info("[Shield] Verified {} ({}) ip={} via Web Panel fallback", username, uuid, ip);
+                    logger.info("[Shield] Verified {} ({}) ip={} via Web Panel", username, uuid, ip);
                 }
             }
         }
 
-        if (matched == null || matched.usedOnBackend) {
+        if (matched == null) {
             if (config.verifyFailClosed) {
                 event.setResult(ResultedEvent.ComponentResult.denied(
                         Component.text("Access denied! Please join via the main proxy first.", NamedTextColor.RED)
                 ));
-                String reason = matched == null ? "not_whitelisted" : "transfer_already_used";
-                logger.warn("[Shield] BLOCKED direct/unverified join ({}): user={} uuid={} ip={}", reason, username, uuid, ip);
+                logger.warn("[Shield] BLOCKED direct/unverified join: user={} uuid={} ip={}", username, uuid, ip);
                 async.submit(() -> panel.pushLog(
                         "ERROR",
                         "VERIFY_DENY",
-                        "Blocked join on backendproxy (" + reason + "): USER=" + username + " UID=" + uuid + " IP=" + ip
+                        "Blocked unverified join on backendproxy: USER=" + username + " UID=" + uuid + " IP=" + ip
                 ));
             }
             return;
@@ -157,7 +157,7 @@ public class BackendProxyHandler {
         matched.source = "backendproxy";
         matched.lastSeen = System.currentTimeMillis();
         matched.graceUntil = 0L;
-        matched.usedOnBackend = true; // one-time use: direct Reconnect must go through mainproxy again
+        matched.usedOnBackend = false;
         onlineHere.put(matched.uuid, ip != null ? ip : matched.ip);
         onlineHere.put(uuid, ip != null ? ip : matched.ip);
 
@@ -225,11 +225,20 @@ public class BackendProxyHandler {
     }
 
     private PlayerEntry findAllowedEntry(String ip, String username, String uuid) {
-        if (ip == null) return null;
+        // First prefer exact IP + (username or uuid)
+        if (ip != null) {
+            for (PlayerEntry entry : whitelist.values()) {
+                if (!ip.equals(entry.ip)) continue;
+                boolean userMatch = username != null && username.equalsIgnoreCase(entry.username);
+                boolean uuidMatch = uuid != null && uuid.equalsIgnoreCase(entry.uuid);
+                if (userMatch || uuidMatch) return entry;
+            }
+        }
+        // Fallback: match whitelisted username or uuid directly (handles Docker/NAT IP differences;
+        // kernel nftables already drops every non-whitelisted public IP)
         for (PlayerEntry entry : whitelist.values()) {
-            if (!ip.equals(entry.ip)) continue;
-            boolean userMatch = username != null && username.equalsIgnoreCase(entry.username);
-            boolean uuidMatch = uuid != null && uuid.equalsIgnoreCase(entry.uuid);
+            boolean userMatch = username != null && !username.isBlank() && username.equalsIgnoreCase(entry.username);
+            boolean uuidMatch = uuid != null && !uuid.isBlank() && uuid.equalsIgnoreCase(entry.uuid);
             if (userMatch || uuidMatch) return entry;
         }
         return null;

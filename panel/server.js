@@ -607,8 +607,24 @@ pluginApp.get('/v1/plugin/verify', requirePluginAuth, (req, res) => {
   }
 
   const entries = store.listWhitelistEntries(proxy.groupId);
+  // 1) Prefer exact IP + (username or uuid)
+  if (norm) {
+    for (const e of entries) {
+      if (e.ip !== norm.ip) continue;
+      const userMatch = username && String(e.username || '').toLowerCase() === username;
+      const uuidMatch = uuid && String(e.uuid || '').toLowerCase() === uuid;
+      if (userMatch || uuidMatch) {
+        return res.json({
+          ok: true,
+          allowed: true,
+          entry: { uuid: e.uuid, username: e.username, ip: e.ip, state: e.state },
+        });
+      }
+    }
+  }
+  // 2) Fallback: match whitelisted username or uuid directly (handles Docker/NAT IP differences;
+  //    kernel nftables already drops every non-whitelisted public IP)
   for (const e of entries) {
-    if (e.ip !== norm.ip) continue;
     const userMatch = username && String(e.username || '').toLowerCase() === username;
     const uuidMatch = uuid && String(e.uuid || '').toLowerCase() === uuid;
     if (userMatch || uuidMatch) {
