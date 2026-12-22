@@ -88,12 +88,22 @@ class FirewallManager {
     } catch {
       await runCmd('nft', ['add', 'table', 'inet', this.table]);
     }
+    // Hook INPUT (host-mode Velocity)
     try {
       await runCmd('nft', ['list', 'chain', 'inet', this.table, 'input']);
     } catch {
       await runCmd('nft', [
         'add', 'chain', 'inet', this.table, 'input',
         '{', 'type', 'filter', 'hook', 'input', 'priority', '-10', ';', 'policy', 'accept', ';', '}',
+      ]);
+    }
+    // Hook FORWARD (Docker / Pterodactyl container Velocity — bypasses INPUT!)
+    try {
+      await runCmd('nft', ['list', 'chain', 'inet', this.table, 'forward']);
+    } catch {
+      await runCmd('nft', [
+        'add', 'chain', 'inet', this.table, 'forward',
+        '{', 'type', 'filter', 'hook', 'forward', 'priority', '-10', ';', 'policy', 'accept', ';', '}',
       ]);
     }
   }
@@ -233,10 +243,12 @@ class FirewallManager {
         ]);
       }
 
-      // Ensure jump rule exists in main input chain
-      const inputRules = await runCmd('nft', ['list', 'chain', 'inet', this.table, 'input']);
-      if (!inputRules.includes(`jump ${chainName}`)) {
-        await runCmd('nft', ['add', 'rule', 'inet', this.table, 'input', 'jump', chainName]);
+      // Ensure jump rule exists in BOTH input (host-mode) AND forward (Docker/Pterodactyl) chains
+      for (const hookChain of ['input', 'forward']) {
+        const hookRules = await runCmd('nft', ['list', 'chain', 'inet', this.table, hookChain]);
+        if (!hookRules.includes(`jump ${chainName}`)) {
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, hookChain, 'jump', chainName]);
+        }
       }
 
       return { ok: true, driver: 'nftables', tcpPorts, udpPorts };
@@ -269,23 +281,33 @@ class FirewallManager {
   }
 
   async ensureIptablesRule(bin, proto, port, setName) {
-    const acceptArgs = ['-I', 'INPUT', '1', '-p', proto, '--dport', String(port), '-m', 'set', '--match-set', setName, 'src', '-j', 'ACCEPT'];
-    const estArgs = ['-I', 'INPUT', '1', '-p', proto, '--dport', String(port), '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT'];
-    const dropArgs = ['-A', 'INPUT', '-p', proto, '--dport', String(port), '-j', 'DROP'];
+    // Apply on INPUT (host-mode) AND DOCKER-USER (if present, for Pterodactyl/Docker)
+    const chains = ['INPUT'];
     try {
-      await runCmd(bin, ['-C', ...acceptArgs.slice(2)]);
+      await runCmd(bin, ['-L', 'DOCKER-USER', '-n']);
+      chains.push('DOCKER-USER');
     } catch {
-      await runCmd(bin, acceptArgs);
+      // Docker not installed
     }
-    try {
-      await runCmd(bin, ['-C', ...estArgs.slice(2)]);
-    } catch {
-      await runCmd(bin, estArgs);
-    }
-    try {
-      await runCmd(bin, ['-C', ...dropArgs.slice(2)]);
-    } catch {
-      await runCmd(bin, dropArgs);
+    for (const chain of chains) {
+      const acceptArgs = ['-I', chain, '1', '-p', proto, '--dport', String(port), '-m', 'set', '--match-set', setName, 'src', '-j', 'ACCEPT'];
+      const estArgs = ['-I', chain, '1', '-p', proto, '--dport', String(port), '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT'];
+      const dropArgs = ['-A', chain, '-p', proto, '--dport', String(port), '-j', 'DROP'];
+      try {
+        await runCmd(bin, ['-C', ...acceptArgs.slice(2)]);
+      } catch {
+        await runCmd(bin, acceptArgs);
+      }
+      try {
+        await runCmd(bin, ['-C', ...estArgs.slice(2)]);
+      } catch {
+        await runCmd(bin, estArgs);
+      }
+      try {
+        await runCmd(bin, ['-C', ...dropArgs.slice(2)]);
+      } catch {
+        await runCmd(bin, dropArgs);
+      }
     }
   }
 
@@ -362,18 +384,20 @@ class FirewallManager {
     if (this.driver !== 'nftables') return;
     const chainName = `prx_${sanitizeId(proxy.id)}`;
     const s = this.setNames(proxy.id);
-    try {
-      const handles = await runCmd('nft', ['-a', 'list', 'chain', 'inet', this.table, 'input']);
-      for (const line of handles.split('\n')) {
-        if (line.includes(`jump ${chainName}`)) {
-          const m = line.match(/handle\s+(\d+)/);
-          if (m) {
-            await runCmd('nft', ['delete', 'rule', 'inet', this.table, 'input', 'handle', m[1]]);
+    for (const hookChain of ['input', 'forward']) {
+      try {
+        const handles = await runCmd('nft', ['-a', 'list', 'chain', 'inet', this.table, hookChain]);
+        for (const line of handles.split('\n')) {
+          if (line.includes(`jump ${chainName}`)) {
+            const m = line.match(/handle\s+(\d+)/);
+            if (m) {
+              await runCmd('nft', ['delete', 'rule', 'inet', this.table, hookChain, 'handle', m[1]]);
+            }
           }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
     try {
       await runCmd('nft', ['delete', 'chain', 'inet', this.table, chainName]);

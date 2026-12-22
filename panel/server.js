@@ -575,6 +575,10 @@ async function start() {
     console.log(`  Web UI Port    : http://${config.panelHost}:${config.panelPort}`);
     console.log(`  Plugin API Port: http://${config.pluginHost}:${config.pluginPort}`);
     console.log(`  Firewall Driver: ${driver}`);
+    if (driver === 'mock' && process.platform === 'linux') {
+      console.log('  [WARNING] Running in MOCK mode! Ports are NOT blocked.');
+      console.log('  [WARNING] Run with sudo/root and install nftables or ipset.');
+    }
     console.log('======================================================');
   });
 
