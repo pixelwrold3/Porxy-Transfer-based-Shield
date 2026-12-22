@@ -92,10 +92,15 @@ public class BackendProxyHandler {
         if (uuid != null) {
             String key = uuid.toLowerCase();
             PlayerEntry entry = whitelist.get(key);
-            // Only enter grace if player is NOT currently connected to this backendproxy
+            // mainproxy already waited grace-seconds before releasing, so unwhitelist immediately
+            // if the player is NOT currently connected to this backendproxy.
             if (entry != null && !onlineHere.containsKey(key)) {
-                entry.state = "GRACE";
-                entry.graceUntil = System.currentTimeMillis() + (config.graceSeconds * 1000L);
+                whitelist.remove(key);
+                async.submit(() -> panel.unwhitelist(entry.ip, entry.uuid, entry.username, "mainproxy_left"));
+                if (config.debug) {
+                    logger.info("[Shield] Immediately unwhitelisted UID={} USER={} IP={} (released by mainproxy)",
+                            entry.uuid, entry.username, entry.ip);
+                }
             }
         }
         JsonObject ok = new JsonObject();

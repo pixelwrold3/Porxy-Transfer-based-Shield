@@ -143,38 +143,65 @@ public class MainProxyHandler {
     }
 
     public SimpleCommand createTransferCommand() {
-        return invocation -> {
-            if (!(invocation.source() instanceof Player player)) {
-                invocation.source().sendMessage(Component.text("Only players can use this command.", NamedTextColor.RED));
-                return;
-            }
-            String uuid = player.getUniqueId().toString().toLowerCase();
-            PlayerEntry entry = players.get(uuid);
-            if (entry == null) {
-                player.sendMessage(Component.text("Please finish logging in before transferring.", NamedTextColor.RED));
-                return;
-            }
-            List<PanelClient.PeerInfo> backends = panel.getPeersByType("backendproxy");
-            PanelClient.PeerInfo target = backends.stream()
-                    .filter(p -> p.online && p.host != null && !p.host.isBlank() && !p.runningTcpPorts.isEmpty())
-                    .findFirst()
-                    .orElse(null);
-
-            if (target == null) {
-                player.sendMessage(Component.text("No backend proxy is currently online.", NamedTextColor.RED));
-                return;
-            }
-
-            async.submit(() -> {
-                pushAllowToBackends(entry);
-                int port = target.runningTcpPorts.get(0);
-                player.sendMessage(Component.text("Transferring to " + target.name + "...", NamedTextColor.GREEN));
-                try {
-                    player.transferToHost(new InetSocketAddress(target.host, port));
-                } catch (Throwable t) {
-                    player.sendMessage(Component.text("Transfer requires Minecraft 1.20.5+ (or Geyser transfer).", NamedTextColor.YELLOW));
+        return new SimpleCommand() {
+            @Override
+            public void execute(Invocation invocation) {
+                if (!(invocation.source() instanceof Player player)) {
+                    invocation.source().sendMessage(Component.text("Only players can use this command.", NamedTextColor.RED));
+                    return;
                 }
-            });
+                String uuid = player.getUniqueId().toString().toLowerCase();
+                PlayerEntry entry = players.get(uuid);
+                if (entry == null) {
+                    player.sendMessage(Component.text("Please finish logging in before transferring.", NamedTextColor.RED));
+                    return;
+                }
+
+                List<PanelClient.PeerInfo> backends = panel.getPeersByType("backendproxy").stream()
+                        .filter(p -> p.online && p.host != null && !p.host.isBlank() && !p.runningTcpPorts.isEmpty())
+                        .toList();
+
+                if (backends.isEmpty()) {
+                    player.sendMessage(Component.text("No backend proxy is currently online.", NamedTextColor.RED));
+                    return;
+                }
+
+                String[] args = invocation.arguments();
+                PanelClient.PeerInfo target;
+                if (args.length >= 1) {
+                    String requested = args[0].trim();
+                    target = backends.stream()
+                            .filter(p -> p.name.equalsIgnoreCase(requested))
+                            .findFirst()
+                            .orElse(null);
+                    if (target == null) {
+                        String names = String.join(", ", backends.stream().map(p -> p.name).toList());
+                        player.sendMessage(Component.text("Unknown backend '" + requested + "'. Online: " + names, NamedTextColor.RED));
+                        return;
+                    }
+                } else {
+                    target = backends.get(0);
+                }
+
+                async.submit(() -> {
+                    pushAllowToBackends(entry);
+                    int port = target.runningTcpPorts.get(0);
+                    player.sendMessage(Component.text("Transferring to " + target.name + "...", NamedTextColor.GREEN));
+                    try {
+                        player.transferToHost(new InetSocketAddress(target.host, port));
+                    } catch (Throwable t) {
+                        player.sendMessage(Component.text("Transfer requires Minecraft 1.20.5+ (or Geyser transfer).", NamedTextColor.YELLOW));
+                    }
+                });
+            }
+
+            @Override
+            public List<String> suggest(Invocation invocation) {
+                return panel.getPeersByType("backendproxy").stream()
+                        .filter(p -> p.online)
+                        .map(p -> p.name)
+                        .toList();
+            }
         };
     }
 

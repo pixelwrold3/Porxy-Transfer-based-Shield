@@ -160,7 +160,6 @@ public class ProxyShieldPlugin {
         if (config.transferCommand == null || config.transferCommand.isBlank()) return;
         CommandManager cm = server.getCommandManager();
         CommandMeta meta = cm.metaBuilder(config.transferCommand)
-                .aliases("practice")
                 .plugin(this)
                 .build();
         cm.register(meta, mainHandler.createTransferCommand());

@@ -18,13 +18,13 @@ public class ConfigManager {
     public String proxyType = "mainproxy"; // mainproxy | backendproxy
     public String pluginBindHost = "0.0.0.0";
     public int pluginPort = 25600;
-    public int graceSeconds = 3;
+    public int graceSeconds = 5;
     public int heartbeatSeconds = 15;
     public int syncIntervalSeconds = 5;
     public boolean verifyFailClosed = true;
     public boolean debug = false;
     public List<String> authPassedServers = new ArrayList<>(List.of("lobby"));
-    public String transferCommand = "backendproxy";
+    public String transferCommand = "transfer";
 
     // web-connector.yml
     public String webIp = "127.0.0.1";
@@ -51,12 +51,12 @@ public class ConfigManager {
         this.proxyType = serverMap.getOrDefault("proxy-type", "mainproxy").trim().toLowerCase(Locale.ROOT);
         this.pluginBindHost = serverMap.getOrDefault("plugin-bind-host", "0.0.0.0").trim();
         this.pluginPort = parseInt(serverMap.get("plugin-port"), 25600);
-        this.graceSeconds = Math.max(1, parseInt(serverMap.get("grace-seconds"), 3));
+        this.graceSeconds = Math.max(1, parseInt(serverMap.get("grace-seconds"), 5));
         this.heartbeatSeconds = Math.max(5, parseInt(serverMap.get("heartbeat-seconds"), 15));
         this.syncIntervalSeconds = Math.max(2, parseInt(serverMap.get("sync-interval-seconds"), 5));
         this.verifyFailClosed = Boolean.parseBoolean(serverMap.getOrDefault("verify-fail-closed", "true"));
         this.debug = Boolean.parseBoolean(serverMap.getOrDefault("debug", "false"));
-        this.transferCommand = serverMap.getOrDefault("transfer-command", "backendproxy").trim();
+        this.transferCommand = serverMap.getOrDefault("transfer-command", "transfer").trim();
 
         String serversRaw = serverMap.getOrDefault("auth-passed-servers", "lobby");
         List<String> parsedServers = new ArrayList<>();
@@ -84,8 +84,8 @@ public class ConfigManager {
                 plugin-bind-host: "0.0.0.0"
                 plugin-port: 25600
 
-                # Grace window (seconds) during transfer disconnect/reconnect
-                grace-seconds: 3
+                # Grace window (seconds) before IP + UID are auto-removed after disconnect
+                grace-seconds: 5
 
                 # Only link players after they enter one of these servers (keeps JPremium untouched!)
                 # Comma-separated list, e.g. "lobby, hub, survivals4"
@@ -98,8 +98,8 @@ public class ConfigManager {
                 # backendproxy only: kick players if IP + username is not whitelisted
                 verify-fail-closed: true
 
-                # Helper command on mainproxy to transfer to the first online backendproxy
-                transfer-command: "backendproxy"
+                # Helper command on mainproxy: /transfer [backend-name]
+                transfer-command: "transfer"
 
                 debug: false
                 """;
