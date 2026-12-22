@@ -127,13 +127,36 @@ public class PanelClient {
         }
     }
 
+    public JsonObject verifyPlayer(String ip, String username, String uuid) {
+        try {
+            String qs = "ip=" + encode(ip) + "&username=" + encode(username) + "&uuid=" + encode(uuid);
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(baseUrl() + "/v1/plugin/verify?" + qs))
+                    .timeout(Duration.ofSeconds(2))
+                    .header("X-Shield-Secret", config.secret)
+                    .GET()
+                    .build();
+            HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+            if (res.statusCode() == 200) {
+                return JsonParser.parseString(res.body()).getAsJsonObject();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private String encode(String s) {
+        if (s == null) return "";
+        return java.net.URLEncoder.encode(s, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     public boolean callPeerPost(PeerInfo peer, String path, JsonObject body) {
         if (peer == null || peer.host == null || peer.host.isBlank() || peer.pluginPort <= 0) return false;
         try {
             String url = "http://" + peer.host + ":" + peer.pluginPort + path;
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(4))
+                    .timeout(Duration.ofMillis(1500))
                     .header("Content-Type", "application/json")
                     .header("X-Group-Secret", groupSecret)
                     .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(body)))

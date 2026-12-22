@@ -153,9 +153,20 @@ public class MainProxyHandler {
                 String uuid = player.getUniqueId().toString().toLowerCase();
                 PlayerEntry entry = players.get(uuid);
                 if (entry == null) {
-                    player.sendMessage(Component.text("Please finish logging in before transferring.", NamedTextColor.RED));
-                    return;
+                    // Auto-register if player is already sitting in an auth-passed server (e.g. lobby)
+                    String curServer = player.getCurrentServer()
+                            .map(sc -> sc.getServerInfo().getName())
+                            .orElse(null);
+                    String ip = extractIp(player);
+                    if (curServer != null && config.isAuthPassedServer(curServer) && ip != null) {
+                        entry = new PlayerEntry(uuid, player.getUsername(), ip, "mainproxy");
+                        players.put(uuid, entry);
+                    } else {
+                        player.sendMessage(Component.text("Please finish logging in before transferring.", NamedTextColor.RED));
+                        return;
+                    }
                 }
+                final PlayerEntry finalEntry = entry;
 
                 List<PanelClient.PeerInfo> backends = panel.getPeersByType("backendproxy").stream()
                         .filter(p -> p.online && p.host != null && !p.host.isBlank() && !p.runningTcpPorts.isEmpty())
@@ -184,7 +195,9 @@ public class MainProxyHandler {
                 }
 
                 async.submit(() -> {
-                    pushAllowToBackends(entry);
+                    // Always persist in Web Panel FIRST so backendproxy fallback verify succeeds even if peer port is blocked
+                    panel.whitelist(finalEntry.ip, finalEntry.uuid, finalEntry.username, "ACTIVE");
+                    pushAllowToBackends(finalEntry);
                     int port = target.runningTcpPorts.get(0);
                     player.sendMessage(Component.text("Transferring to " + target.name + "...", NamedTextColor.GREEN));
                     try {

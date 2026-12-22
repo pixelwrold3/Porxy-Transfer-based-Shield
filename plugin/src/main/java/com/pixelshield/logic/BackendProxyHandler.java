@@ -119,6 +119,23 @@ public class BackendProxyHandler {
 
         // Match exact (ip + username) OR (ip + uuid) in local whitelist
         PlayerEntry matched = findAllowedEntry(ip, username, uuid);
+
+        // Fallback: ask local Web Panel (<1ms on 127.0.0.1) in case direct peer-to-peer port was blocked/unreachable
+        if (matched == null && ip != null) {
+            JsonObject panelRes = panel.verifyPlayer(ip, username, uuid);
+            if (panelRes != null && panelRes.has("allowed") && panelRes.get("allowed").getAsBoolean()) {
+                JsonObject e = panelRes.has("entry") && panelRes.get("entry").isJsonObject()
+                        ? panelRes.getAsJsonObject("entry") : null;
+                String eUuid = (e != null && e.has("uuid")) ? e.get("uuid").getAsString() : uuid;
+                String eUser = (e != null && e.has("username")) ? e.get("username").getAsString() : username;
+                matched = new PlayerEntry(eUuid, eUser, ip, "mainproxy");
+                whitelist.put(matched.uuid, matched);
+                if (config.debug) {
+                    logger.info("[Shield] Verified {} ({}) ip={} via Web Panel fallback", username, uuid, ip);
+                }
+            }
+        }
+
         if (matched == null) {
             if (config.verifyFailClosed) {
                 event.setResult(ResultedEvent.ComponentResult.denied(

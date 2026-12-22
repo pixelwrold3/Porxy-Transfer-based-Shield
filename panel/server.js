@@ -487,6 +487,35 @@ pluginApp.post('/v1/plugin/whitelist', requirePluginAuth, async (req, res) => {
   return res.json({ ok: true, ip: norm.ip, uuid, username: username || '' });
 });
 
+// Verify if (ip + username/uuid) is currently whitelisted anywhere in the group.
+// Called by backendproxy on LoginEvent as a <1ms local fallback if peer-to-peer push didn't arrive.
+pluginApp.get('/v1/plugin/verify', requirePluginAuth, (req, res) => {
+  const proxy = req.proxy;
+  const norm = normalizeIp(req.query.ip || '');
+  const username = String(req.query.username || '').trim().toLowerCase();
+  const uuid = String(req.query.uuid || '').trim().toLowerCase();
+
+  if (!norm) {
+    return res.json({ ok: true, allowed: false, reason: 'invalid_ip' });
+  }
+
+  const entries = store.listWhitelistEntries(proxy.groupId);
+  for (const e of entries) {
+    if (e.ip !== norm.ip) continue;
+    const userMatch = username && String(e.username || '').toLowerCase() === username;
+    const uuidMatch = uuid && String(e.uuid || '').toLowerCase() === uuid;
+    if (userMatch || uuidMatch) {
+      return res.json({
+        ok: true,
+        allowed: true,
+        entry: { uuid: e.uuid, username: e.username, ip: e.ip, state: e.state },
+      });
+    }
+  }
+
+  return res.json({ ok: true, allowed: false, reason: 'not_whitelisted' });
+});
+
 // Unwhitelist IP + UID (only removes from kernel when no active session shares the IP)
 pluginApp.post('/v1/plugin/unwhitelist', requirePluginAuth, async (req, res) => {
   const proxy = req.proxy;
