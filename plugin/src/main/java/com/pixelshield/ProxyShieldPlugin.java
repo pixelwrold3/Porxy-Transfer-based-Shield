@@ -157,12 +157,15 @@ public class ProxyShieldPlugin {
     }
 
     private void registerTransferCommand() {
-        if (config.transferCommand == null || config.transferCommand.isBlank()) return;
         CommandManager cm = server.getCommandManager();
-        CommandMeta meta = cm.metaBuilder(config.transferCommand)
-                .plugin(this)
-                .build();
-        cm.register(meta, mainHandler.createTransferCommand());
+        for (ConfigManager.TransferCommand tc : config.transferCommands) {
+            if (tc.command == null || tc.command.isBlank()) continue;
+            CommandMeta meta = cm.metaBuilder(tc.command)
+                    .plugin(this)
+                    .build();
+            cm.register(meta, mainHandler.createCommandFor(tc));
+            logger.info("[ProxyShield] Registered transfer command /{} -> {}:{}", tc.command, tc.ip, tc.port);
+        }
     }
 
     @Subscribe

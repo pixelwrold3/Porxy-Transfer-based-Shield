@@ -107,12 +107,13 @@ public class MainProxyHandler {
         }
     }
 
-    private void pushAllowToBackends(PlayerEntry entry) {
+    private void pushAllowToBackends(PlayerEntry entry, boolean isTransfer) {
         JsonObject body = new JsonObject();
         body.addProperty("uuid", entry.uuid);
         body.addProperty("username", entry.username);
         body.addProperty("ip", entry.ip);
         body.addProperty("source", "mainproxy");
+        body.addProperty("transfer", isTransfer);
 
         List<PanelClient.PeerInfo> backends = panel.getPeersByType("backendproxy");
         boolean sentAny = false;
@@ -124,9 +125,12 @@ public class MainProxyHandler {
             }
         }
         if (!sentAny) {
-            // Fallback: let panel know directly so UI & kernel still reflect it
             panel.whitelist(entry.ip, entry.uuid, entry.username, "ACTIVE");
         }
+    }
+
+    private void pushAllowToBackends(PlayerEntry entry) {
+        pushAllowToBackends(entry, false);
     }
 
     private void pushReleaseToBackends(PlayerEntry entry) {
@@ -142,81 +146,44 @@ public class MainProxyHandler {
         panel.unwhitelist(entry.ip, entry.uuid, entry.username, "mainproxy_expired");
     }
 
-    public SimpleCommand createTransferCommand() {
-        return new SimpleCommand() {
-            @Override
-            public void execute(Invocation invocation) {
-                if (!(invocation.source() instanceof Player player)) {
-                    invocation.source().sendMessage(Component.text("Only players can use this command.", NamedTextColor.RED));
-                    return;
-                }
-                String uuid = player.getUniqueId().toString().toLowerCase();
-                PlayerEntry entry = players.get(uuid);
-                if (entry == null) {
-                    // Auto-register if player is already sitting in an auth-passed server (e.g. lobby)
-                    String curServer = player.getCurrentServer()
-                            .map(sc -> sc.getServerInfo().getName())
-                            .orElse(null);
-                    String ip = extractIp(player);
-                    if (curServer != null && config.isAuthPassedServer(curServer) && ip != null) {
-                        entry = new PlayerEntry(uuid, player.getUsername(), ip, "mainproxy");
-                        players.put(uuid, entry);
-                    } else {
-                        player.sendMessage(Component.text("Please finish logging in before transferring.", NamedTextColor.RED));
-                        return;
-                    }
-                }
-                final PlayerEntry finalEntry = entry;
-
-                List<PanelClient.PeerInfo> backends = panel.getPeersByType("backendproxy").stream()
-                        .filter(p -> p.online && p.host != null && !p.host.isBlank() && !p.runningTcpPorts.isEmpty())
-                        .toList();
-
-                if (backends.isEmpty()) {
-                    player.sendMessage(Component.text("No backend proxy is currently online.", NamedTextColor.RED));
-                    return;
-                }
-
-                String[] args = invocation.arguments();
-                PanelClient.PeerInfo target;
-                if (args.length >= 1) {
-                    String requested = args[0].trim();
-                    target = backends.stream()
-                            .filter(p -> p.name.equalsIgnoreCase(requested))
-                            .findFirst()
-                            .orElse(null);
-                    if (target == null) {
-                        String names = String.join(", ", backends.stream().map(p -> p.name).toList());
-                        player.sendMessage(Component.text("Unknown backend '" + requested + "'. Online: " + names, NamedTextColor.RED));
-                        return;
-                    }
+    public SimpleCommand createCommandFor(ConfigManager.TransferCommand targetCmd) {
+        return invocation -> {
+            if (!(invocation.source() instanceof Player player)) {
+                invocation.source().sendMessage(Component.text("Only players can use this command.", NamedTextColor.RED));
+                return;
+            }
+            String uuid = player.getUniqueId().toString().toLowerCase();
+            PlayerEntry entry = players.get(uuid);
+            if (entry == null) {
+                String curServer = player.getCurrentServer()
+                        .map(sc -> sc.getServerInfo().getName())
+                        .orElse(null);
+                String ip = extractIp(player);
+                if (curServer != null && config.isAuthPassedServer(curServer) && ip != null) {
+                    entry = new PlayerEntry(uuid, player.getUsername(), ip, "mainproxy");
+                    players.put(uuid, entry);
                 } else {
-                    target = backends.get(0);
+                    player.sendMessage(Component.text("Please finish logging in before transferring.", NamedTextColor.RED));
+                    return;
                 }
-
-        async.submit(() -> {
-                    // Always persist in Web Panel FIRST so backendproxy fallback verify succeeds even if peer port is blocked
-                    finalEntry.state = "ACTIVE";
-                    finalEntry.graceUntil = System.currentTimeMillis() + (config.graceSeconds * 1000L);
-                    panel.whitelist(finalEntry.ip, finalEntry.uuid, finalEntry.username, "ACTIVE");
-                    pushAllowToBackends(finalEntry);
-                    int port = target.runningTcpPorts.get(0);
-                    player.sendMessage(Component.text("Transferring to " + target.name + "...", NamedTextColor.GREEN));
-                    try {
-                        player.transferToHost(new InetSocketAddress(target.host, port));
-                    } catch (Throwable t) {
-                        player.sendMessage(Component.text("Transfer requires Minecraft 1.20.5+ (or Geyser transfer).", NamedTextColor.YELLOW));
-                    }
-                });
             }
+            final PlayerEntry finalEntry = entry;
 
-            @Override
-            public List<String> suggest(Invocation invocation) {
-                return panel.getPeersByType("backendproxy").stream()
-                        .filter(p -> p.online)
-                        .map(p -> p.name)
-                        .toList();
-            }
+            async.submit(() -> {
+                finalEntry.state = "ACTIVE";
+                finalEntry.graceUntil = System.currentTimeMillis() + (config.graceSeconds * 1000L);
+                // 1) Persist in Web Panel first (guarantees /v1/plugin/verify fallback succeeds)
+                panel.whitelist(finalEntry.ip, finalEntry.uuid, finalEntry.username, "ACTIVE");
+                // 2) Push fresh transfer=true ticket directly to backendproxy peer(s)
+                pushAllowToBackends(finalEntry, true);
+
+                player.sendMessage(Component.text("Transferring to " + targetCmd.command + "...", NamedTextColor.GREEN));
+                try {
+                    player.transferToHost(new InetSocketAddress(targetCmd.ip, targetCmd.port));
+                } catch (Throwable t) {
+                    player.sendMessage(Component.text("Transfer requires Minecraft 1.20.5+ (or Geyser transfer).", NamedTextColor.YELLOW));
+                }
+            });
         };
     }
 

@@ -14,6 +14,18 @@ import java.util.*;
 public class ConfigManager {
     private final Path dataDir;
 
+    public static class TransferCommand {
+        public final String command;
+        public final String ip;
+        public final int port;
+
+        public TransferCommand(String command, String ip, int port) {
+            this.command = command;
+            this.ip = ip;
+            this.port = port;
+        }
+    }
+
     // server-setting.yml
     public String proxyType = "mainproxy"; // mainproxy | backendproxy
     public String pluginBindHost = "0.0.0.0";
@@ -24,7 +36,9 @@ public class ConfigManager {
     public boolean verifyFailClosed = true;
     public boolean debug = false;
     public List<String> authPassedServers = new ArrayList<>(List.of("lobby"));
-    public String transferCommand = "transfer";
+
+    // transfers_command.yml
+    public List<TransferCommand> transferCommands = new ArrayList<>();
 
     // web-connector.yml
     public String webIp = "127.0.0.1";
@@ -39,12 +53,16 @@ public class ConfigManager {
         Files.createDirectories(dataDir);
         Path serverFile = dataDir.resolve("server-setting.yml");
         Path connectorFile = dataDir.resolve("web-connector.yml");
+        Path transferFile = dataDir.resolve("transfers_command.yml");
 
         if (!Files.exists(serverFile)) {
             Files.writeString(serverFile, defaultServerSettingYaml(), StandardCharsets.UTF_8);
         }
         if (!Files.exists(connectorFile)) {
             Files.writeString(connectorFile, defaultWebConnectorYaml(), StandardCharsets.UTF_8);
+        }
+        if (!Files.exists(transferFile)) {
+            Files.writeString(transferFile, defaultTransfersCommandYaml(), StandardCharsets.UTF_8);
         }
 
         Map<String, String> serverMap = parseSimpleYaml(Files.readAllLines(serverFile, StandardCharsets.UTF_8));
@@ -56,7 +74,6 @@ public class ConfigManager {
         this.syncIntervalSeconds = Math.max(2, parseInt(serverMap.get("sync-interval-seconds"), 5));
         this.verifyFailClosed = Boolean.parseBoolean(serverMap.getOrDefault("verify-fail-closed", "true"));
         this.debug = Boolean.parseBoolean(serverMap.getOrDefault("debug", "false"));
-        this.transferCommand = serverMap.getOrDefault("transfer-command", "transfer").trim();
 
         String serversRaw = serverMap.getOrDefault("auth-passed-servers", "lobby");
         List<String> parsedServers = new ArrayList<>();
@@ -72,6 +89,8 @@ public class ConfigManager {
         this.webIp = connMap.getOrDefault("web-ip", "127.0.0.1").trim();
         this.webPort = parseInt(connMap.get("web-port"), 4000);
         this.secret = connMap.getOrDefault("secret", "PASTE_SECRET_FROM_WEB_PANEL").trim();
+
+        this.transferCommands = parseTransfersCommandYaml(Files.readAllLines(transferFile, StandardCharsets.UTF_8));
     }
 
     private String defaultServerSettingYaml() {
@@ -98,11 +117,73 @@ public class ConfigManager {
                 # backendproxy only: kick players if IP + username is not whitelisted
                 verify-fail-closed: true
 
-                # Helper command on mainproxy: /transfer [backend-name]
-                transfer-command: "transfer"
-
                 debug: false
                 """;
+    }
+
+    private String defaultTransfersCommandYaml() {
+        return """
+                # Proxy-Transfer Shield - Dedicated Transfer Commands
+                # Each entry registers a command (e.g. /practice, /bw) on mainproxy.
+                # When a player runs it, mainproxy sends { uuid, username, ip } to the target
+                # backendproxy & Web Panel BEFORE transferring so it never blocks legit players.
+                transfer-commands:
+                  practice:
+                    ip: "130.210.70.242"
+                    port: 19132
+                  bw:
+                    ip: "130.210.70.242"
+                    port: 11211
+                """;
+    }
+
+    private List<TransferCommand> parseTransfersCommandYaml(List<String> lines) {
+        List<TransferCommand> out = new ArrayList<>();
+        String currentName = null;
+        String currentIp = null;
+        int currentPort = 0;
+
+        for (String raw : lines) {
+            if (raw == null) continue;
+            String trimmed = raw.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+
+            // Count leading spaces
+            int indent = 0;
+            while (indent < raw.length() && raw.charAt(indent) == ' ') indent++;
+
+            if (indent == 0 && trimmed.startsWith("transfer-commands:")) {
+                continue;
+            }
+
+            if (indent >= 1 && indent <= 3 && trimmed.endsWith(":")) {
+                if (currentName != null && currentIp != null && currentPort > 0) {
+                    out.add(new TransferCommand(currentName, currentIp, currentPort));
+                }
+                currentName = stripQuotes(trimmed.substring(0, trimmed.length() - 1).trim()).toLowerCase(Locale.ROOT);
+                currentIp = null;
+                currentPort = 0;
+                continue;
+            }
+
+            int idx = trimmed.indexOf(':');
+            if (idx > 0 && currentName != null) {
+                String k = trimmed.substring(0, idx).trim().toLowerCase(Locale.ROOT);
+                String v = stripQuotes(trimmed.substring(idx + 1).trim());
+                if (!v.startsWith("\"") && !v.startsWith("'")) {
+                    int hash = v.indexOf('#');
+                    if (hash >= 0) v = v.substring(0, hash).trim();
+                }
+                v = stripQuotes(v);
+                if ("ip".equals(k)) currentIp = v;
+                else if ("port".equals(k)) currentPort = parseInt(v, 0);
+            }
+        }
+
+        if (currentName != null && currentIp != null && currentPort > 0) {
+            out.add(new TransferCommand(currentName, currentIp, currentPort));
+        }
+        return out;
     }
 
     private String defaultWebConnectorYaml() {
