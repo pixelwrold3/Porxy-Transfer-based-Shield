@@ -9,6 +9,7 @@ public class PlayerEntry {
     public volatile long linkedAt;
     public volatile long lastSeen;
     public volatile long graceUntil;
+    public volatile boolean usedOnBackend = false;
 
     public PlayerEntry(String uuid, String username, String ip, String source) {
         this.uuid = uuid.toLowerCase();

@@ -18,7 +18,7 @@ public class ConfigManager {
     public String proxyType = "mainproxy"; // mainproxy | backendproxy
     public String pluginBindHost = "0.0.0.0";
     public int pluginPort = 25600;
-    public int graceSeconds = 5;
+    public int graceSeconds = 8;
     public int heartbeatSeconds = 15;
     public int syncIntervalSeconds = 5;
     public boolean verifyFailClosed = true;
@@ -51,7 +51,7 @@ public class ConfigManager {
         this.proxyType = serverMap.getOrDefault("proxy-type", "mainproxy").trim().toLowerCase(Locale.ROOT);
         this.pluginBindHost = serverMap.getOrDefault("plugin-bind-host", "0.0.0.0").trim();
         this.pluginPort = parseInt(serverMap.get("plugin-port"), 25600);
-        this.graceSeconds = Math.max(1, parseInt(serverMap.get("grace-seconds"), 5));
+        this.graceSeconds = Math.max(1, parseInt(serverMap.get("grace-seconds"), 8));
         this.heartbeatSeconds = Math.max(5, parseInt(serverMap.get("heartbeat-seconds"), 15));
         this.syncIntervalSeconds = Math.max(2, parseInt(serverMap.get("sync-interval-seconds"), 5));
         this.verifyFailClosed = Boolean.parseBoolean(serverMap.getOrDefault("verify-fail-closed", "true"));
@@ -85,7 +85,7 @@ public class ConfigManager {
                 plugin-port: 25600
 
                 # Grace window (seconds) before IP + UID are auto-removed after disconnect
-                grace-seconds: 5
+                grace-seconds: 8
 
                 # Only link players after they enter one of these servers (keeps JPremium untouched!)
                 # Comma-separated list, e.g. "lobby, hub, survivals4"

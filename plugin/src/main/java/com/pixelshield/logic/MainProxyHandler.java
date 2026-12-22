@@ -194,8 +194,10 @@ public class MainProxyHandler {
                     target = backends.get(0);
                 }
 
-                async.submit(() -> {
+        async.submit(() -> {
                     // Always persist in Web Panel FIRST so backendproxy fallback verify succeeds even if peer port is blocked
+                    finalEntry.state = "ACTIVE";
+                    finalEntry.graceUntil = System.currentTimeMillis() + (config.graceSeconds * 1000L);
                     panel.whitelist(finalEntry.ip, finalEntry.uuid, finalEntry.username, "ACTIVE");
                     pushAllowToBackends(finalEntry);
                     int port = target.runningTcpPorts.get(0);

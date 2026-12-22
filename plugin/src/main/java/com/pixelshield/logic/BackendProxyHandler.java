@@ -72,6 +72,7 @@ public class BackendProxyHandler {
             existing.state = "ACTIVE";
             existing.lastSeen = System.currentTimeMillis();
             existing.graceUntil = 0L;
+            existing.usedOnBackend = false; // fresh authorization from mainproxy / /transfer
             return existing;
         });
 
@@ -136,16 +137,17 @@ public class BackendProxyHandler {
             }
         }
 
-        if (matched == null) {
+        if (matched == null || matched.usedOnBackend) {
             if (config.verifyFailClosed) {
                 event.setResult(ResultedEvent.ComponentResult.denied(
                         Component.text("Access denied! Please join via the main proxy first.", NamedTextColor.RED)
                 ));
-                logger.warn("[Shield] BLOCKED direct/unverified join: user={} uuid={} ip={}", username, uuid, ip);
+                String reason = matched == null ? "not_whitelisted" : "transfer_already_used";
+                logger.warn("[Shield] BLOCKED direct/unverified join ({}): user={} uuid={} ip={}", reason, username, uuid, ip);
                 async.submit(() -> panel.pushLog(
                         "ERROR",
                         "VERIFY_DENY",
-                        "Blocked unverified join on backendproxy: USER=" + username + " UID=" + uuid + " IP=" + ip
+                        "Blocked join on backendproxy (" + reason + "): USER=" + username + " UID=" + uuid + " IP=" + ip
                 ));
             }
             return;
@@ -155,6 +157,7 @@ public class BackendProxyHandler {
         matched.source = "backendproxy";
         matched.lastSeen = System.currentTimeMillis();
         matched.graceUntil = 0L;
+        matched.usedOnBackend = true; // one-time use: direct Reconnect must go through mainproxy again
         onlineHere.put(matched.uuid, ip != null ? ip : matched.ip);
         onlineHere.put(uuid, ip != null ? ip : matched.ip);
 
