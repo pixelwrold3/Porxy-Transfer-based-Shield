@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proxy-Transfer Shield Panel</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- LOGIN VIEW -->
+  <div id="login-view" class="login-wrapper">
+    <div class="login-card">
+      <div class="brand-badge">SHIELD</div>
+      <h1>Proxy-Transfer Shield</h1>
+      <p class="subtitle">Kernel Firewall &amp; Multi-Proxy Whitelist Control</p>
+      <form id="login-form">
+        <label>Username</label>
+        <input type="text" id="login-user" placeholder="admin" required autocomplete="username" />
+        <label>Password</label>
+        <input type="password" id="login-pass" placeholder="Enter password" required autocomplete="current-password" />
+        <div id="login-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn btn-primary full-width">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- DASHBOARD VIEW -->
+  <div id="app-view" class="app-layout hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-row">
+          <span class="brand-dot"></span>
+          <strong>Shield Panel</strong>
+        </div>
+        <div class="meta-pills">
+          <span id="fw-pill" class="pill">FW: ...</span>
+          <span id="plugin-port-pill" class="pill">API: ...</span>
+        </div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-head">
+          <span>GROUPS</span>
+          <button id="btn-open-group-modal" class="btn-icon" title="Create Group">+</button>
+        </div>
+        <div id="group-list" class="group-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <span id="ws-indicator" class="ws-status offline">WS Disconnected</span>
+        <button id="btn-logout" class="btn btn-ghost btn-sm">Logout</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <div id="empty-state" class="empty-state">
+        <h2>No group selected</h2>
+        <p>Create a group to add your <code>mainproxy</code> and <code>backendproxy</code> instances.</p>
+        <button id="btn-empty-create-group" class="btn btn-primary">+ Create Group</button>
+      </div>
+
+      <div id="group-view" class="hidden">
+        <header class="group-header">
+          <div>
+            <h2 id="group-title">Group Name</h2>
+            <p id="group-desc" class="muted"></p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-open-proxy-modal" class="btn btn-primary">+ Add Proxy</button>
+            <button id="btn-delete-group" class="btn btn-danger btn-sm">Delete Group</button>
+          </div>
+        </header>
+
+        <!-- STATS -->
+        <section class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-label">Online Proxies</div>
+            <div class="stat-value"><span id="stat-online">0</span><span class="stat-sub"> / <span id="stat-total">0</span></span></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Whitelisted Players</div>
+            <div class="stat-value accent" id="stat-players">0</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Whitelisted IPs</div>
+            <div class="stat-value" id="stat-ips">0</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Protection Mode</div>
+            <div class="stat-value small" id="stat-driver">nftables</div>
+          </div>
+        </section>
+
+        <!-- PROXIES -->
+        <section class="panel-card">
+          <div class="card-head">
+            <h3>Proxies in Group</h3>
+            <span class="muted small">Green = Linked with Web Panel</span>
+          </div>
+          <div id="proxy-grid" class="proxy-grid"></div>
+        </section>
+
+        <!-- WHITELISTED PLAYERS -->
+        <section class="panel-card">
+          <div class="card-head">
+            <h3>Active Whitelisted Players &amp; IPs</h3>
+            <span class="muted small" id="whitelist-count-label">0 entries</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>UUID</th>
+                  <th>IP Address</th>
+                  <th>Linked On</th>
+                  <th>State</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="whitelist-tbody">
+                <tr><td colspan="6" class="empty-cell">No players currently whitelisted</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- LIVE GROUP CONSOLE -->
+        <section class="panel-card console-card">
+          <div class="card-head">
+            <h3>Live Group Console</h3>
+            <div class="console-actions">
+              <label class="checkbox-label"><input type="checkbox" id="chk-autoscroll" checked /> Auto-scroll</label>
+              <button id="btn-clear-console" class="btn btn-ghost btn-sm">Clear View</button>
+            </div>
+          </div>
+          <div id="group-console" class="console-box"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- CREATE GROUP MODAL -->
+  <div id="modal-group" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Create Group</h3>
+        <button class="modal-close" data-close="modal-group">&times;</button>
+      </div>
+      <form id="form-group">
+        <label>Group Name</label>
+        <input type="text" id="group-name-input" placeholder="e.g. Practice Network" required />
+        <label>Description (optional)</label>
+        <input type="text" id="group-desc-input" placeholder="Main proxy + Practice backend shield" />
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="modal-group">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ADD PROXY MODAL -->
+  <div id="modal-proxy" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Add Proxy to Group</h3>
+        <button class="modal-close" data-close="modal-proxy">&times;</button>
+      </div>
+      <form id="form-proxy">
+        <label>Proxy Type</label>
+        <select id="proxy-type-input">
+          <option value="mainproxy">mainproxy (Remote Entry Proxy)</option>
+          <option value="backendproxy">backendproxy (Same VM as Web Panel)</option>
+        </select>
+
+        <label>Proxy Name</label>
+        <input type="text" id="proxy-name-input" placeholder="e.g. main-1 or practice-1" required />
+
+        <div id="main-fields">
+          <label>Machine IP</label>
+          <input type="text" id="proxy-host-input" placeholder="e.g. 148.135.210.69" />
+          <label>Plugin Additional Port (for plugin-to-plugin)</label>
+          <input type="number" id="proxy-port-main-input" placeholder="e.g. 25600" min="1" max="65535" />
+        </div>
+
+        <div id="backend-fields" class="hidden">
+          <label>Plugin Bind IP (default 0.0.0.0)</label>
+          <input type="text" id="proxy-bind-host-input" value="0.0.0.0" placeholder="0.0.0.0" />
+          <label>Public IP (optional — so remote mainproxy can reach this plugin port)</label>
+          <input type="text" id="proxy-public-host-input" placeholder="e.g. 130.210.70.242" />
+          <label>Plugin Additional Port</label>
+          <input type="number" id="proxy-port-backend-input" placeholder="e.g. 25601" min="1" max="65535" />
+          <label>Game Running TCP Port(s) (comma separated)</label>
+          <input type="text" id="proxy-tcp-ports-input" placeholder="e.g. 25565, 25566" />
+          <label>Game Running UDP Port(s) (optional, e.g. Geyser)</label>
+          <input type="text" id="proxy-udp-ports-input" placeholder="e.g. 19132" />
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="modal-proxy">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create &amp; Generate Secret</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CONFIG / SECRET MODAL -->
+  <div id="modal-secret" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>web-connector.yml</h3>
+        <button class="modal-close" data-close="modal-secret">&times;</button>
+      </div>
+      <p class="muted small">Paste this into <code>plugins/proxy-shield/web-connector.yml</code> and restart the proxy.</p>
+      <pre id="secret-yaml-preview" class="code-box"></pre>
+      <div class="modal-actions">
+        <button type="button" id="btn-copy-secret" class="btn btn-ghost">Copy Secret Only</button>
+        <button type="button" id="btn-copy-yaml" class="btn btn-primary">Copy web-connector.yml</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

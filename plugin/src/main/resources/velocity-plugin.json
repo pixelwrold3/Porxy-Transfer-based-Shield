@@ -1,0 +1,8 @@
+{
+  "id": "proxy-shield",
+  "name": "ProxyTransferShield",
+  "version": "1.0.0",
+  "description": "Transfer-based dynamic kernel firewall & UID+IP whitelist bridge for Velocity proxies",
+  "authors": ["pixelwrold3"],
+  "main": "com.pixelshield.ProxyShieldPlugin"
+}

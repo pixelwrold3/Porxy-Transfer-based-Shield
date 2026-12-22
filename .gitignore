@@ -1,0 +1,10 @@
+node_modules/
+panel/.env
+panel/data/
+plugin/target/
+plugin/build/
+plugin/.gradle/
+*.jar
+!gradle-wrapper.jar
+.DS_Store
+Thumbs.db

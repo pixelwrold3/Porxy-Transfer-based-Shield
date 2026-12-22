@@ -1,0 +1,587 @@
+const http = require('http');
+const path = require('path');
+const express = require('express');
+const { WebSocketServer } = require('ws');
+const config = require('./lib/config');
+const auth = require('./lib/auth');
+const store = require('./lib/store');
+const { FirewallManager, normalizeIp } = require('./lib/firewall');
+
+const firewall = new FirewallManager();
+
+// =========================================================================
+// WebSocket Broadcast Helper (Admin Panel Live Updates)
+// =========================================================================
+const adminClients = new Set();
+
+function broadcast(event, payload) {
+  const data = JSON.stringify({ event, data: payload, ts: Date.now() });
+  for (const ws of adminClients) {
+    if (ws.readyState === 1) {
+      ws.send(data);
+    }
+  }
+}
+
+function logAndBroadcast(groupId, level, tag, message) {
+  const entry = store.addGroupLog(groupId, level, tag, message);
+  broadcast('group_log', { groupId, entry });
+  return entry;
+}
+
+function broadcastGroupSnapshot(groupId) {
+  const group = store.getGroup(groupId);
+  if (!group) return;
+  broadcast('group_update', {
+    groupId,
+    proxies: store.listProxiesByGroup(groupId),
+    stats: store.getGroupStats(groupId),
+    whitelist: store.getUniqueWhitelistedPlayers(groupId),
+  });
+}
+
+// Helper: peer info sent to plugins so mainproxy <-> backendproxy auto-discover each other
+function buildPeersForProxy(proxy) {
+  const group = store.getGroup(proxy.groupId);
+  const all = store.listProxiesByGroup(proxy.groupId);
+  return {
+    groupId: proxy.groupId,
+    groupName: group ? group.name : '',
+    groupSecret: group ? group.groupSecret : '',
+    self: {
+      id: proxy.id,
+      name: proxy.name,
+      type: proxy.type,
+      host: proxy.host,
+      publicHost: proxy.publicHost,
+      pluginPort: proxy.pluginPort,
+      runningTcpPorts: proxy.runningTcpPorts,
+      runningUdpPorts: proxy.runningUdpPorts,
+    },
+    peers: all
+      .filter((p) => p.id !== proxy.id)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        type: p.type,
+        host: p.publicHost || p.host,
+        bindHost: p.host,
+        pluginPort: p.pluginPort,
+        runningTcpPorts: p.runningTcpPorts,
+        runningUdpPorts: p.runningUdpPorts,
+        online: p.status.online,
+      })),
+  };
+}
+
+// Helper: sync kernel whitelist for all backend proxies in a group when an IP is added/removed
+async function kernelAllowForGroup(groupId, ip, username, uuid, sourceProxy) {
+  const backends = store.listProxiesByGroup(groupId).filter((p) => p.type === 'backendproxy');
+  for (const backend of backends) {
+    try {
+      const res = await firewall.allowIp(backend, ip);
+      logAndBroadcast(
+        groupId,
+        'FW',
+        'WHITELIST',
+        `IP ${ip} | UID ${uuid} | USER ${username} -> KERNEL ALLOW on ${backend.name} (TCP:${(backend.runningTcpPorts || []).join(',') || '-'} UDP:${(backend.runningUdpPorts || []).join(',') || '-'}) [${res.driver}] via ${sourceProxy.name}`
+      );
+    } catch (err) {
+      logAndBroadcast(groupId, 'ERROR', 'FW_ERR', `Failed to allow ${ip} on ${backend.name}: ${err.message}`);
+    }
+  }
+}
+
+async function kernelRemoveForGroupIfUnused(groupId, ip, username, uuid, sourceProxy) {
+  const remaining = store.countSessionsByIp(groupId, ip);
+  if (remaining > 0) {
+    logAndBroadcast(
+      groupId,
+      'INFO',
+      'REF_KEEP',
+      `IP ${ip} kept whitelisted (${remaining} active session(s) still linked) after ${username} unlinked from ${sourceProxy.name}`
+    );
+    return;
+  }
+  const backends = store.listProxiesByGroup(groupId).filter((p) => p.type === 'backendproxy');
+  for (const backend of backends) {
+    try {
+      const res = await firewall.removeIp(backend, ip);
+      logAndBroadcast(
+        groupId,
+        'WARN',
+        'UNWHITELIST',
+        `IP ${ip} | UID ${uuid} | USER ${username} -> KERNEL REMOVE on ${backend.name} [${res.driver}] (no active proxy sessions)`
+      );
+    } catch (err) {
+      logAndBroadcast(groupId, 'ERROR', 'FW_ERR', `Failed to remove ${ip} on ${backend.name}: ${err.message}`);
+    }
+  }
+}
+
+// =========================================================================
+// 1. ADMIN WEB PANEL SERVER (PANEL_PORT)
+// =========================================================================
+const panelApp = express();
+panelApp.use(express.json({ limit: '1mb' }));
+panelApp.use(express.static(path.join(__dirname, 'public')));
+
+// Health
+panelApp.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    firewallDriver: firewall.getDriver(),
+    pluginPort: config.pluginPort,
+    panelPort: config.panelPort,
+  });
+});
+
+// Login
+panelApp.post('/api/auth/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (!auth.verifyCredentials(username, password)) {
+    return res.status(401).json({ error: 'Invalid username or password' });
+  }
+  const token = auth.signToken(username);
+  return res.json({ token, username });
+});
+
+panelApp.get('/api/auth/me', auth.requireAdmin, (req, res) => {
+  res.json({
+    username: req.user.sub,
+    firewallDriver: firewall.getDriver(),
+    pluginPort: config.pluginPort,
+    panelPort: config.panelPort,
+    rateLimitPerIp: config.rateLimitPerIp,
+    maxConnPerIp: config.maxConnPerIp,
+    banSeconds: config.banSeconds,
+  });
+});
+
+// Groups
+panelApp.get('/api/groups', auth.requireAdmin, (_req, res) => {
+  res.json({ groups: store.listGroups() });
+});
+
+panelApp.post('/api/groups', auth.requireAdmin, (req, res) => {
+  const { name, description } = req.body || {};
+  if (!name || !String(name).trim()) {
+    return res.status(400).json({ error: 'Group name is required' });
+  }
+  const group = store.createGroup(name, description);
+  logAndBroadcast(group.id, 'SUCCESS', 'GROUP', `Group "${group.name}" created`);
+  broadcast('groups_changed', {});
+  res.status(201).json({ group });
+});
+
+panelApp.get('/api/groups/:groupId', auth.requireAdmin, (req, res) => {
+  const group = store.getGroup(req.params.groupId);
+  if (!group) return res.status(404).json({ error: 'Group not found' });
+  res.json({
+    group,
+    proxies: store.listProxiesByGroup(group.id),
+    stats: store.getGroupStats(group.id),
+    whitelist: store.getUniqueWhitelistedPlayers(group.id),
+    logs: store.getGroupLogs(group.id, 300),
+  });
+});
+
+panelApp.delete('/api/groups/:groupId', auth.requireAdmin, async (req, res) => {
+  const removed = store.deleteGroup(req.params.groupId);
+  if (!removed) return res.status(404).json({ error: 'Group not found' });
+  for (const p of removed.proxies) {
+    if (p.type === 'backendproxy') {
+      await firewall.deleteProxyRules(p);
+    }
+  }
+  broadcast('groups_changed', {});
+  res.json({ ok: true });
+});
+
+// Proxies inside a group
+panelApp.post('/api/groups/:groupId/proxies', auth.requireAdmin, async (req, res) => {
+  const group = store.getGroup(req.params.groupId);
+  if (!group) return res.status(404).json({ error: 'Group not found' });
+
+  const { name, type, host, publicHost, pluginPort, runningTcpPorts, runningUdpPorts } = req.body || {};
+  if (!name || !String(name).trim()) {
+    return res.status(400).json({ error: 'Proxy name is required' });
+  }
+  const port = parseInt(pluginPort, 10);
+  if (!port || port < 1 || port > 65535) {
+    return res.status(400).json({ error: 'Valid plugin port (1-65535) is required' });
+  }
+  if (type !== 'mainproxy' && type !== 'backendproxy') {
+    return res.status(400).json({ error: 'Type must be mainproxy or backendproxy' });
+  }
+  if (type === 'mainproxy' && (!host || !String(host).trim())) {
+    return res.status(400).json({ error: 'Machine IP is required for mainproxy' });
+  }
+
+  const proxy = store.createProxy({
+    groupId: group.id,
+    name,
+    type,
+    host: host || '0.0.0.0',
+    publicHost: publicHost || '',
+    pluginPort: port,
+    runningTcpPorts,
+    runningUdpPorts,
+  });
+
+  if (proxy.type === 'backendproxy') {
+    try {
+      await firewall.syncProxyRules(proxy);
+      logAndBroadcast(
+        group.id,
+        'FW',
+        'RULES',
+        `Firewall rules synced for ${proxy.name} (TCP: ${(proxy.runningTcpPorts || []).join(',') || 'none'} | UDP: ${(proxy.runningUdpPorts || []).join(',') || 'none'}) [${firewall.getDriver()}]`
+      );
+    } catch (err) {
+      logAndBroadcast(group.id, 'ERROR', 'FW_ERR', `Rule sync failed for ${proxy.name}: ${err.message}`);
+    }
+  }
+
+  logAndBroadcast(
+    group.id,
+    'SUCCESS',
+    'PROXY',
+    `Created ${proxy.type} "${proxy.name}" (${proxy.host}:${proxy.pluginPort})`
+  );
+  broadcastGroupSnapshot(group.id);
+  res.status(201).json({ proxy });
+});
+
+panelApp.put('/api/proxies/:proxyId', auth.requireAdmin, async (req, res) => {
+  const proxy = store.updateProxy(req.params.proxyId, req.body || {});
+  if (!proxy) return res.status(404).json({ error: 'Proxy not found' });
+  if (proxy.type === 'backendproxy') {
+    try {
+      await firewall.syncProxyRules(proxy);
+    } catch (err) {
+      logAndBroadcast(proxy.groupId, 'ERROR', 'FW_ERR', `Rule resync failed for ${proxy.name}: ${err.message}`);
+    }
+  }
+  logAndBroadcast(proxy.groupId, 'INFO', 'PROXY', `Updated ${proxy.type} "${proxy.name}"`);
+  broadcastGroupSnapshot(proxy.groupId);
+  res.json({ proxy });
+});
+
+panelApp.post('/api/proxies/:proxyId/regenerate-secret', auth.requireAdmin, (req, res) => {
+  const proxy = store.regenerateProxySecret(req.params.proxyId);
+  if (!proxy) return res.status(404).json({ error: 'Proxy not found' });
+  store.setProxyOffline(proxy.id);
+  logAndBroadcast(proxy.groupId, 'WARN', 'SECRET', `Regenerated secret for "${proxy.name}"`);
+  broadcastGroupSnapshot(proxy.groupId);
+  res.json({ proxy });
+});
+
+panelApp.delete('/api/proxies/:proxyId', auth.requireAdmin, async (req, res) => {
+  const proxy = store.deleteProxy(req.params.proxyId);
+  if (!proxy) return res.status(404).json({ error: 'Proxy not found' });
+  if (proxy.type === 'backendproxy') {
+    await firewall.deleteProxyRules(proxy);
+  }
+  logAndBroadcast(proxy.groupId, 'WARN', 'PROXY', `Deleted ${proxy.type} "${proxy.name}"`);
+  broadcastGroupSnapshot(proxy.groupId);
+  res.json({ ok: true });
+});
+
+// Manual unwhitelist from panel UI
+panelApp.post('/api/groups/:groupId/whitelist/remove', auth.requireAdmin, async (req, res) => {
+  const { ip, uuid, username } = req.body || {};
+  const group = store.getGroup(req.params.groupId);
+  if (!group) return res.status(404).json({ error: 'Group not found' });
+  const entries = store.listWhitelistEntries(group.id).filter(
+    (e) => (uuid && e.uuid === String(uuid).toLowerCase()) || (ip && e.ip === ip)
+  );
+  for (const e of entries) {
+    store.removeWhitelistSession(group.id, e.proxyId, e.uuid);
+  }
+  if (ip) {
+    await kernelRemoveForGroupIfUnused(group.id, ip, username || 'manual', uuid || '-', { name: 'ADMIN_PANEL' });
+  }
+  broadcastGroupSnapshot(group.id);
+  res.json({ ok: true, removed: entries.length });
+});
+
+// Clear logs
+panelApp.post('/api/groups/:groupId/logs/clear', auth.requireAdmin, (req, res) => {
+  const group = store.getGroup(req.params.groupId);
+  if (!group) return res.status(404).json({ error: 'Group not found' });
+  logAndBroadcast(group.id, 'INFO', 'CONSOLE', 'Console marker added by admin');
+  res.json({ ok: true });
+});
+
+// Fallback SPA
+panelApp.get('*', (_req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+const panelServer = http.createServer(panelApp);
+const wss = new WebSocketServer({ server: panelServer, path: '/ws' });
+
+wss.on('connection', (ws, req) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const token = url.searchParams.get('token');
+  const user = auth.verifyWsToken(token);
+  if (!user) {
+    ws.close(4001, 'Unauthorized');
+    return;
+  }
+  adminClients.add(ws);
+  ws.send(JSON.stringify({ event: 'connected', data: { firewallDriver: firewall.getDriver() }, ts: Date.now() }));
+  ws.on('close', () => adminClients.delete(ws));
+});
+
+// =========================================================================
+// 2. DEDICATED PLUGIN CONNECTOR SERVER (PLUGIN_PORT from .env)
+// =========================================================================
+const pluginApp = express();
+pluginApp.use(express.json({ limit: '2mb' }));
+
+function requirePluginAuth(req, res, next) {
+  const secret = req.headers['x-shield-secret'] || req.body?.secret || '';
+  const proxy = store.getProxyBySecret(String(secret));
+  if (!proxy) {
+    return res.status(401).json({ error: 'Invalid proxy secret' });
+  }
+  req.proxy = proxy;
+  req.remoteIp = normalizeIp(req.socket.remoteAddress)?.ip || req.socket.remoteAddress;
+  return next();
+}
+
+// Initial link / handshake from Velocity plugin
+pluginApp.post('/v1/plugin/link', requirePluginAuth, async (req, res) => {
+  const proxy = req.proxy;
+  const { version, pluginPort, proxyType } = req.body || {};
+
+  // Update status online
+  const { wasOnline } = store.setProxyOnline(proxy.id, {
+    remoteIp: req.remoteIp,
+    version: version || 'unknown',
+    playerCount: 0,
+  });
+
+  // Sync firewall rules if backendproxy
+  if (proxy.type === 'backendproxy') {
+    try {
+      await firewall.syncProxyRules(proxy);
+    } catch (err) {
+      logAndBroadcast(proxy.groupId, 'ERROR', 'FW_ERR', `Firewall sync error for ${proxy.name}: ${err.message}`);
+    }
+  }
+
+  if (!wasOnline) {
+    logAndBroadcast(
+      proxy.groupId,
+      'SUCCESS',
+      'LINKED',
+      `Proxy "${proxy.name}" (${proxy.type}) CONNECTED from ${req.remoteIp} (pluginPort=${pluginPort || proxy.pluginPort})`
+    );
+  }
+
+  if (proxyType && proxyType !== proxy.type) {
+    logAndBroadcast(
+      proxy.groupId,
+      'WARN',
+      'MISMATCH',
+      `Proxy "${proxy.name}" reported proxy-type="${proxyType}" but panel is configured as "${proxy.type}"`
+    );
+  }
+
+  broadcastGroupSnapshot(proxy.groupId);
+  return res.json({
+    ok: true,
+    firewallDriver: firewall.getDriver(),
+    ...buildPeersForProxy(proxy),
+  });
+});
+
+// Heartbeat from Velocity plugin (returns fresh peer list + keeps status green)
+pluginApp.post('/v1/plugin/heartbeat', requirePluginAuth, async (req, res) => {
+  const proxy = req.proxy;
+  const { playerCount, activePlayers } = req.body || {};
+
+  store.setProxyOnline(proxy.id, {
+    remoteIp: req.remoteIp,
+    playerCount: typeof playerCount === 'number' ? playerCount : 0,
+  });
+
+  // Refresh kernel timeouts for active IPs so agent/nftables timeout never drops online players
+  if (Array.isArray(activePlayers)) {
+    const seenKeys = new Set();
+    for (const p of activePlayers) {
+      if (!p || !p.uuid || !p.ip) continue;
+      const norm = normalizeIp(p.ip);
+      if (!norm) continue;
+      const { session } = store.upsertWhitelistSession(proxy.groupId, {
+        proxyId: proxy.id,
+        proxyName: proxy.name,
+        proxyType: proxy.type,
+        uuid: p.uuid,
+        username: p.username || '',
+        ip: norm.ip,
+        state: p.state || 'ACTIVE',
+      });
+      seenKeys.add(session.key);
+      if (proxy.type === 'backendproxy') {
+        try {
+          await firewall.allowIp(proxy, norm.ip);
+        } catch {
+          // ignore refresh errors
+        }
+      }
+    }
+    // Note: backendproxy explicitly calls /unwhitelist when both proxies confirm gone
+  }
+
+  broadcastGroupSnapshot(proxy.groupId);
+  return res.json({
+    ok: true,
+    ...buildPeersForProxy(proxy),
+  });
+});
+
+// Whitelist IP + UID (called by backendproxy when receiving player from mainproxy, or directly)
+pluginApp.post('/v1/plugin/whitelist', requirePluginAuth, async (req, res) => {
+  const proxy = req.proxy;
+  const { ip, uuid, username, state } = req.body || {};
+  const norm = normalizeIp(ip);
+  if (!norm || !uuid) {
+    return res.status(400).json({ error: 'Valid ip and uuid are required' });
+  }
+
+  const { isNew } = store.upsertWhitelistSession(proxy.groupId, {
+    proxyId: proxy.id,
+    proxyName: proxy.name,
+    proxyType: proxy.type,
+    uuid,
+    username: username || '',
+    ip: norm.ip,
+    state: state || 'ACTIVE',
+  });
+
+  // Apply kernel whitelist on backend running port(s)
+  if (proxy.type === 'backendproxy') {
+    try {
+      const fwRes = await firewall.allowIp(proxy, norm.ip);
+      if (isNew) {
+        logAndBroadcast(
+          proxy.groupId,
+          'FW',
+          'WHITELIST',
+          `IP ${norm.ip} | UID ${uuid} | USER ${username || '-'} -> ALLOWED on ${proxy.name} [${fwRes.driver}]`
+        );
+      }
+    } catch (err) {
+      logAndBroadcast(proxy.groupId, 'ERROR', 'FW_ERR', `Allow failed for ${norm.ip} on ${proxy.name}: ${err.message}`);
+      return res.status(500).json({ error: err.message });
+    }
+  } else {
+    await kernelAllowForGroup(proxy.groupId, norm.ip, username || '-', uuid, proxy);
+  }
+
+  broadcastGroupSnapshot(proxy.groupId);
+  return res.json({ ok: true, ip: norm.ip, uuid, username: username || '' });
+});
+
+// Unwhitelist IP + UID (only removes from kernel when no active session shares the IP)
+pluginApp.post('/v1/plugin/unwhitelist', requirePluginAuth, async (req, res) => {
+  const proxy = req.proxy;
+  const { ip, uuid, username, reason } = req.body || {};
+  const norm = normalizeIp(ip);
+
+  if (uuid) {
+    store.removeWhitelistSession(proxy.groupId, proxy.id, uuid);
+  }
+
+  if (norm) {
+    await kernelRemoveForGroupIfUnused(
+      proxy.groupId,
+      norm.ip,
+      username || '-',
+      uuid || '-',
+      { name: reason ? `${proxy.name} (${reason})` : proxy.name }
+    );
+  }
+
+  broadcastGroupSnapshot(proxy.groupId);
+  return res.json({ ok: true });
+});
+
+// Plugin can push custom console log lines (e.g. DENY, GRACE, SYNC)
+pluginApp.post('/v1/plugin/log', requirePluginAuth, (req, res) => {
+  const proxy = req.proxy;
+  const { level, tag, message } = req.body || {};
+  logAndBroadcast(proxy.groupId, level || 'INFO', tag || proxy.name.toUpperCase(), message || '');
+  return res.json({ ok: true });
+});
+
+// Clean disconnect notice
+pluginApp.post('/v1/plugin/disconnect', requirePluginAuth, (req, res) => {
+  const proxy = req.proxy;
+  const { wasOnline } = store.setProxyOffline(proxy.id);
+  if (wasOnline) {
+    logAndBroadcast(proxy.groupId, 'WARN', 'OFFLINE', `Proxy "${proxy.name}" (${proxy.type}) disconnected cleanly`);
+  }
+  broadcastGroupSnapshot(proxy.groupId);
+  return res.json({ ok: true });
+});
+
+const pluginServer = http.createServer(pluginApp);
+
+// =========================================================================
+// Background Reaper: mark timed-out proxies offline
+// =========================================================================
+setInterval(() => {
+  const now = Date.now();
+  const timeoutMs = config.proxyTimeoutSeconds * 1000;
+  for (const proxy of store.getAllProxies()) {
+    const status = store.getProxyStatus(proxy.id);
+    if (status.online && status.lastSeen && now - status.lastSeen > timeoutMs) {
+      store.setProxyOffline(proxy.id);
+      logAndBroadcast(
+        proxy.groupId,
+        'ERROR',
+        'TIMEOUT',
+        `Proxy "${proxy.name}" (${proxy.type}) marked OFFLINE (heartbeat timeout > ${config.proxyTimeoutSeconds}s)`
+      );
+      broadcastGroupSnapshot(proxy.groupId);
+    }
+  }
+}, 5000);
+
+// =========================================================================
+// Start Both Servers
+// =========================================================================
+async function start() {
+  const driver = await firewall.init();
+  // Sync existing backendproxy firewall rules on boot
+  for (const proxy of store.getAllProxies()) {
+    if (proxy.type === 'backendproxy') {
+      try {
+        await firewall.syncProxyRules(proxy);
+      } catch (err) {
+        console.error(`[Firewall] Startup rule sync failed for ${proxy.name}:`, err.message);
+      }
+    }
+  }
+
+  panelServer.listen(config.panelPort, config.panelHost, () => {
+    console.log('======================================================');
+    console.log(`  Proxy-Transfer Shield Panel running!`);
+    console.log(`  Web UI Port    : http://${config.panelHost}:${config.panelPort}`);
+    console.log(`  Plugin API Port: http://${config.pluginHost}:${config.pluginPort}`);
+    console.log(`  Firewall Driver: ${driver}`);
+    console.log('======================================================');
+  });
+
+  pluginServer.listen(config.pluginPort, config.pluginHost);
+}
+
+start().catch((err) => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});
