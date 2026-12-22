@@ -23,7 +23,7 @@ function genSecret(bytes = 24) {
 function loadDb() {
   ensureDataDir();
   if (!fs.existsSync(DB_FILE)) {
-    return { groups: [], proxies: [] };
+    return { groups: [], proxies: [], blocked: [] };
   }
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf8');
@@ -31,10 +31,11 @@ function loadDb() {
     return {
       groups: Array.isArray(parsed.groups) ? parsed.groups : [],
       proxies: Array.isArray(parsed.proxies) ? parsed.proxies : [],
+      blocked: Array.isArray(parsed.blocked) ? parsed.blocked : [],
     };
   } catch (err) {
     console.error('[Store] Failed to parse db.json, starting empty:', err.message);
-    return { groups: [], proxies: [] };
+    return { groups: [], proxies: [], blocked: [] };
   }
 }
 
@@ -84,6 +85,7 @@ function deleteGroup(groupId) {
   const [removed] = db.groups.splice(idx, 1);
   const removedProxies = db.proxies.filter((p) => p.groupId === groupId);
   db.proxies = db.proxies.filter((p) => p.groupId !== groupId);
+  db.blocked = (db.blocked || []).filter((b) => b.groupId !== groupId);
   removedProxies.forEach((p) => proxyStatus.delete(p.id));
   whitelist.delete(groupId);
   groupLogs.delete(groupId);
@@ -359,6 +361,72 @@ function getGroupLogs(groupId, limit = 200) {
   return arr.slice(-limit);
 }
 
+// --- Permanent Blocklist ---
+function listBlocked(groupId) {
+  if (!Array.isArray(db.blocked)) db.blocked = [];
+  return db.blocked
+    .filter((b) => b.groupId === groupId)
+    .sort((a, b) => b.blockedAt - a.blockedAt);
+}
+
+function addBlocked({ groupId, username, uuid, ip, reason }) {
+  if (!Array.isArray(db.blocked)) db.blocked = [];
+  const entry = {
+    id: genId('blk'),
+    groupId,
+    username: String(username || '').trim(),
+    uuid: String(uuid || '').trim().toLowerCase(),
+    ip: String(ip || '').trim(),
+    reason: String(reason || 'Permanently blocked by admin').trim(),
+    blockedAt: Date.now(),
+    permanent: true,
+  };
+  const exists = db.blocked.find(
+    (b) =>
+      b.groupId === groupId &&
+      ((entry.ip && b.ip === entry.ip) ||
+        (entry.uuid && b.uuid === entry.uuid) ||
+        (entry.username && b.username.toLowerCase() === entry.username.toLowerCase()))
+  );
+  if (exists) {
+    if (entry.username) exists.username = entry.username;
+    if (entry.uuid) exists.uuid = entry.uuid;
+    if (entry.ip) exists.ip = entry.ip;
+    if (reason) exists.reason = entry.reason;
+    exists.blockedAt = Date.now();
+    saveDb();
+    return exists;
+  }
+  db.blocked.push(entry);
+  saveDb();
+  return entry;
+}
+
+function removeBlocked(groupId, blockId) {
+  if (!Array.isArray(db.blocked)) db.blocked = [];
+  const idx = db.blocked.findIndex((b) => b.groupId === groupId && b.id === blockId);
+  if (idx === -1) return null;
+  const [removed] = db.blocked.splice(idx, 1);
+  saveDb();
+  return removed;
+}
+
+function isBlocked(groupId, { ip, uuid, username }) {
+  if (!Array.isArray(db.blocked)) return null;
+  const uLower = String(username || '').trim().toLowerCase();
+  const idLower = String(uuid || '').trim().toLowerCase();
+  const ipStr = String(ip || '').trim();
+  return (
+    db.blocked.find(
+      (b) =>
+        b.groupId === groupId &&
+        ((ipStr && b.ip && b.ip === ipStr) ||
+          (idLower && b.uuid && b.uuid === idLower) ||
+          (uLower && b.username && b.username.toLowerCase() === uLower))
+    ) || null
+  );
+}
+
 module.exports = {
   listGroups,
   getGroup,
@@ -383,4 +451,8 @@ module.exports = {
   getGroupStats,
   addGroupLog,
   getGroupLogs,
+  listBlocked,
+  addBlocked,
+  removeBlocked,
+  isBlocked,
 };

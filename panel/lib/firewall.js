@@ -379,6 +379,51 @@ class FirewallManager {
     return { ok: true, driver: this.driver, ip, action: 'REMOVE' };
   }
 
+  async blockIpPermanent(proxy, rawIp) {
+    const parsed = normalizeIp(rawIp);
+    if (!parsed) throw new Error(`Invalid IP address: ${rawIp}`);
+    const { ip, family } = parsed;
+
+    await this.removeIp(proxy, ip);
+
+    if (this.driver === 'mock') {
+      return { ok: true, driver: 'mock', ip, action: 'PERM_BLOCK' };
+    }
+
+    const s = this.setNames(proxy.id);
+    if (this.driver === 'nftables') {
+      const setName = family === 6 ? s.ban6 : s.ban4;
+      // 365 days kernel ban on the backend running port(s) only
+      await runCmd('nft', ['add', 'element', 'inet', this.table, setName, `{ ${ip} timeout 365d }`]);
+      return { ok: true, driver: 'nftables', ip, set: setName, action: 'PERM_BLOCK' };
+    }
+
+    return { ok: true, driver: this.driver, ip, action: 'PERM_BLOCK' };
+  }
+
+  async unblockIpPermanent(proxy, rawIp) {
+    const parsed = normalizeIp(rawIp);
+    if (!parsed) return { ok: false, ip: rawIp, error: 'Invalid IP' };
+    const { ip, family } = parsed;
+
+    if (this.driver === 'mock') {
+      return { ok: true, driver: 'mock', ip, action: 'UNBLOCK' };
+    }
+
+    const s = this.setNames(proxy.id);
+    if (this.driver === 'nftables') {
+      const setName = family === 6 ? s.ban6 : s.ban4;
+      try {
+        await runCmd('nft', ['delete', 'element', 'inet', this.table, setName, `{ ${ip} }`]);
+      } catch {
+        // ignore if absent
+      }
+      return { ok: true, driver: 'nftables', ip, set: setName, action: 'UNBLOCK' };
+    }
+
+    return { ok: true, driver: this.driver, ip, action: 'UNBLOCK' };
+  }
+
   async deleteProxyRules(proxy) {
     this.proxyIpRefs.delete(proxy.id);
     if (this.driver !== 'nftables') return;

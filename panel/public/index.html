@@ -66,6 +66,7 @@
             <p id="group-desc" class="muted"></p>
           </div>
           <div class="header-actions">
+            <button id="btn-open-block-modal" class="btn btn-danger btn-sm">Block IP / UID</button>
             <button id="btn-open-proxy-modal" class="btn btn-primary">+ Add Proxy</button>
             <button id="btn-delete-group" class="btn btn-danger btn-sm">Delete Group</button>
           </div>
@@ -120,6 +121,31 @@
               </thead>
               <tbody id="whitelist-tbody">
                 <tr><td colspan="6" class="empty-cell">No players currently whitelisted</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- BLOCKED PLAYERS & IPS -->
+        <section class="panel-card">
+          <div class="card-head">
+            <h3>Permanently Blocked Players &amp; IPs</h3>
+            <span class="muted small" id="blocked-count-label">0 blocked</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>UUID</th>
+                  <th>IP Address</th>
+                  <th>Reason</th>
+                  <th>Blocked At</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="blocked-tbody">
+                <tr><td colspan="6" class="empty-cell">No blocked players or IPs</td></tr>
               </tbody>
             </table>
           </div>
@@ -242,6 +268,30 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close="modal-edit-proxy">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MANUAL BLOCK MODAL -->
+  <div id="modal-block" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Permanently Block Player / IP</h3>
+        <button class="modal-close" data-close="modal-block">&times;</button>
+      </div>
+      <form id="form-block">
+        <label>Username (optional)</label>
+        <input type="text" id="block-username" placeholder="e.g. griefer123" />
+        <label>UUID (optional)</label>
+        <input type="text" id="block-uuid" placeholder="e.g. d03c4907-..." />
+        <label>IP Address (optional)</label>
+        <input type="text" id="block-ip" placeholder="e.g. 1.2.3.4" />
+        <label>Reason</label>
+        <input type="text" id="block-reason" value="Permanently blocked by admin" />
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="modal-block">Cancel</button>
+          <button type="submit" class="btn btn-danger">Block Permanently</button>
         </div>
       </form>
     </div>

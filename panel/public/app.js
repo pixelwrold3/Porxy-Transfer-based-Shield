@@ -117,7 +117,7 @@ function connectWs() {
       if (msg.event === 'groups_changed') {
         loadGroups();
       } else if (msg.event === 'group_update') {
-        const { groupId, proxies, stats, whitelist } = msg.data;
+        const { groupId, proxies, stats, whitelist, blocked } = msg.data;
         const g = state.groups.find((x) => x.id === groupId);
         if (g) {
           g.proxies = proxies;
@@ -128,6 +128,7 @@ function connectWs() {
           renderGroupStats(stats);
           renderProxies(proxies);
           renderWhitelist(whitelist);
+          if (blocked) renderBlocked(blocked);
         }
       } else if (msg.event === 'group_log') {
         if (state.activeGroupId === msg.data.groupId) {
@@ -200,6 +201,7 @@ async function selectGroup(groupId) {
   renderGroupStats(data.stats);
   renderProxies(data.proxies);
   renderWhitelist(data.whitelist);
+  renderBlocked(data.blocked || []);
   renderConsole(data.logs || []);
 }
 
@@ -275,10 +277,38 @@ function renderWhitelist(players) {
         <td>${escapeHtml((pl.sources || []).join(', '))}</td>
         <td><span class="state-badge ${escapeHtml(pl.state || 'ACTIVE')}">${escapeHtml(pl.state || 'ACTIVE')}</span></td>
         <td>
-          <button class="btn btn-danger btn-sm" onclick="window.removeWl('${escapeHtml(pl.ip)}','${escapeHtml(pl.uuid)}','${escapeHtml(pl.username || '')}')">Unwhitelist</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-ghost btn-sm" onclick="window.removeWl('${escapeHtml(pl.ip)}','${escapeHtml(pl.uuid)}','${escapeHtml(pl.username || '')}')">Unwhitelist</button>
+            <button class="btn btn-danger btn-sm" onclick="window.blockPerm('${escapeHtml(pl.ip)}','${escapeHtml(pl.uuid)}','${escapeHtml(pl.username || '')}')">Block Perm</button>
+          </div>
         </td>
       </tr>`
     )
+    .join('');
+}
+
+function renderBlocked(blocked) {
+  const tbody = $('blocked-tbody');
+  $('blocked-count-label').textContent = `${(blocked || []).length} blocked`;
+  if (!blocked || blocked.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">No blocked players or IPs</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = blocked
+    .map((b) => {
+      const when = b.blockedAt ? new Date(b.blockedAt).toLocaleString() : '-';
+      return `
+      <tr>
+        <td>${escapeHtml(b.username || '-')}</td>
+        <td>${escapeHtml(b.uuid || '-')}</td>
+        <td>${escapeHtml(b.ip || '-')}</td>
+        <td>${escapeHtml(b.reason || '-')}</td>
+        <td>${escapeHtml(when)}</td>
+        <td>
+          <button class="btn btn-primary btn-sm" onclick="window.unblockPerm('${escapeHtml(b.id)}')">Unblock</button>
+        </td>
+      </tr>`;
+    })
     .join('');
 }
 
@@ -361,6 +391,22 @@ window.removeWl = async (ip, uuid, username) => {
   });
 };
 
+window.blockPerm = async (ip, uuid, username) => {
+  if (!state.activeGroupId) return;
+  if (!confirm(`Permanently block ${username || ip} (${ip})?`)) return;
+  await api(`/api/groups/${encodeURIComponent(state.activeGroupId)}/blocked`, {
+    method: 'POST',
+    body: JSON.stringify({ ip, uuid, username, reason: 'Blocked from whitelist' }),
+  });
+};
+
+window.unblockPerm = async (blockId) => {
+  if (!state.activeGroupId) return;
+  await api(`/api/groups/${encodeURIComponent(state.activeGroupId)}/blocked/${encodeURIComponent(blockId)}`, {
+    method: 'DELETE',
+  });
+};
+
 // =========================================================================
 // Modals & Forms
 // =========================================================================
@@ -374,7 +420,25 @@ document.querySelectorAll('[data-close]').forEach((el) => {
 $('btn-open-group-modal').addEventListener('click', () => openModal('modal-group'));
 $('btn-empty-create-group').addEventListener('click', () => openModal('modal-group'));
 $('btn-open-proxy-modal').addEventListener('click', () => openModal('modal-proxy'));
+$('btn-open-block-modal').addEventListener('click', () => openModal('modal-block'));
 $('btn-clear-console').addEventListener('click', () => { $('group-console').innerHTML = ''; });
+
+$('form-block').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!state.activeGroupId) return;
+  await api(`/api/groups/${encodeURIComponent(state.activeGroupId)}/blocked`, {
+    method: 'POST',
+    body: JSON.stringify({
+      username: $('block-username').value.trim(),
+      uuid: $('block-uuid').value.trim(),
+      ip: $('block-ip').value.trim(),
+      reason: $('block-reason').value.trim() || 'Permanently blocked by admin',
+    }),
+  });
+  $('form-block').reset();
+  closeModal('modal-block');
+  await selectGroup(state.activeGroupId);
+});
 
 $('btn-copy-secret').addEventListener('click', () => {
   if (state.currentSecretObj) navigator.clipboard.writeText(state.currentSecretObj.secret);

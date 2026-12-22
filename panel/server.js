@@ -37,6 +37,7 @@ function broadcastGroupSnapshot(groupId) {
     proxies: store.listProxiesByGroup(groupId),
     stats: store.getGroupStats(groupId),
     whitelist: store.getUniqueWhitelistedPlayers(groupId),
+    blocked: store.listBlocked(groupId),
   });
 }
 
@@ -182,6 +183,7 @@ panelApp.get('/api/groups/:groupId', auth.requireAdmin, (req, res) => {
     proxies: store.listProxiesByGroup(group.id),
     stats: store.getGroupStats(group.id),
     whitelist: store.getUniqueWhitelistedPlayers(group.id),
+    blocked: store.listBlocked(group.id),
     logs: store.getGroupLogs(group.id, 300),
   });
 });
@@ -304,6 +306,96 @@ panelApp.post('/api/groups/:groupId/whitelist/remove', auth.requireAdmin, async 
   }
   broadcastGroupSnapshot(group.id);
   res.json({ ok: true, removed: entries.length });
+});
+
+// Permanent Block (IP + UID + Username)
+panelApp.post('/api/groups/:groupId/blocked', auth.requireAdmin, async (req, res) => {
+  const group = store.getGroup(req.params.groupId);
+  if (!group) return res.status(404).json({ error: 'Group not found' });
+
+  const { username, uuid, ip, reason } = req.body || {};
+  if (!username && !uuid && !ip) {
+    return res.status(400).json({ error: 'Provide at least one of username, uuid, or ip' });
+  }
+  const norm = ip ? normalizeIp(ip) : null;
+  if (ip && !norm) {
+    return res.status(400).json({ error: 'Invalid IP address' });
+  }
+
+  const entry = store.addBlocked({
+    groupId: group.id,
+    username,
+    uuid,
+    ip: norm ? norm.ip : '',
+    reason,
+  });
+
+  // Remove any active whitelist sessions matching this blocked entry
+  const sessions = store.listWhitelistEntries(group.id).filter(
+    (e) =>
+      (entry.ip && e.ip === entry.ip) ||
+      (entry.uuid && e.uuid === entry.uuid) ||
+      (entry.username && e.username.toLowerCase() === entry.username.toLowerCase())
+  );
+  for (const s of sessions) {
+    store.removeWhitelistSession(group.id, s.proxyId, s.uuid);
+  }
+
+  // Apply permanent kernel block on all backendproxy running ports in this group
+  if (entry.ip) {
+    const backends = store.listProxiesByGroup(group.id).filter((p) => p.type === 'backendproxy');
+    for (const b of backends) {
+      try {
+        const fwRes = await firewall.blockIpPermanent(b, entry.ip);
+        logAndBroadcast(
+          group.id,
+          'ERROR',
+          'PERM_BLOCK',
+          `BLOCKED IP ${entry.ip} | UID ${entry.uuid || '-'} | USER ${entry.username || '-'} on ${b.name} [${fwRes.driver}] (${entry.reason})`
+        );
+      } catch (err) {
+        logAndBroadcast(group.id, 'ERROR', 'FW_ERR', `Permanent block failed for ${entry.ip} on ${b.name}: ${err.message}`);
+      }
+    }
+  } else {
+    logAndBroadcast(
+      group.id,
+      'ERROR',
+      'PERM_BLOCK',
+      `BLOCKED UID ${entry.uuid || '-'} | USER ${entry.username || '-'} (${entry.reason})`
+    );
+  }
+
+  broadcastGroupSnapshot(group.id);
+  res.status(201).json({ entry });
+});
+
+panelApp.delete('/api/groups/:groupId/blocked/:blockId', auth.requireAdmin, async (req, res) => {
+  const group = store.getGroup(req.params.groupId);
+  if (!group) return res.status(404).json({ error: 'Group not found' });
+
+  const removed = store.removeBlocked(group.id, req.params.blockId);
+  if (!removed) return res.status(404).json({ error: 'Blocked entry not found' });
+
+  if (removed.ip) {
+    const backends = store.listProxiesByGroup(group.id).filter((p) => p.type === 'backendproxy');
+    for (const b of backends) {
+      try {
+        await firewall.unblockIpPermanent(b, removed.ip);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  logAndBroadcast(
+    group.id,
+    'SUCCESS',
+    'UNBLOCK',
+    `UNBLOCKED IP ${removed.ip || '-'} | UID ${removed.uuid || '-'} | USER ${removed.username || '-'}`
+  );
+  broadcastGroupSnapshot(group.id);
+  res.json({ ok: true });
 });
 
 // Clear logs
@@ -453,6 +545,17 @@ pluginApp.post('/v1/plugin/whitelist', requirePluginAuth, async (req, res) => {
     return res.status(400).json({ error: 'Valid ip and uuid are required' });
   }
 
+  const blocked = store.isBlocked(proxy.groupId, { ip: norm.ip, uuid, username });
+  if (blocked) {
+    logAndBroadcast(
+      proxy.groupId,
+      'ERROR',
+      'BLOCKED_DENY',
+      `Refused whitelist for permanently blocked entry: IP=${norm.ip} UID=${uuid} USER=${username || '-'}`
+    );
+    return res.status(403).json({ error: 'Permanently blocked', reason: blocked.reason });
+  }
+
   const { isNew } = store.upsertWhitelistSession(proxy.groupId, {
     proxyId: proxy.id,
     proxyName: proxy.name,
@@ -497,6 +600,10 @@ pluginApp.get('/v1/plugin/verify', requirePluginAuth, (req, res) => {
 
   if (!norm) {
     return res.json({ ok: true, allowed: false, reason: 'invalid_ip' });
+  }
+
+  if (store.isBlocked(proxy.groupId, { ip: norm.ip, uuid, username })) {
+    return res.json({ ok: true, allowed: false, reason: 'permanently_blocked' });
   }
 
   const entries = store.listWhitelistEntries(proxy.groupId);
