@@ -245,6 +245,7 @@ function renderProxies(proxies) {
           </div>
           <div class="proxy-actions">
             <button class="btn btn-primary btn-sm" onclick="window.openSecret('${escapeHtml(p.id)}')">Config / Secret</button>
+            <button class="btn btn-ghost btn-sm" onclick="window.openEditProxy('${escapeHtml(p.id)}')">Edit</button>
             <button class="btn btn-ghost btn-sm" onclick="window.regenSecret('${escapeHtml(p.id)}')">Regen Secret</button>
             <button class="btn btn-danger btn-sm" onclick="window.delProxy('${escapeHtml(p.id)}')">Delete</button>
           </div>
@@ -315,6 +316,29 @@ window.openSecret = (proxyId) => {
   state.currentSecretObj = { secret: p.secret, yaml };
   $('secret-yaml-preview').textContent = yaml;
   $('modal-secret').classList.remove('hidden');
+};
+
+window.openEditProxy = (proxyId) => {
+  const p = (state.activeGroupData?.proxies || []).find((x) => x.id === proxyId);
+  if (!p) return;
+  const isBackend = p.type === 'backendproxy';
+  $('edit-proxy-id').value = p.id;
+  $('edit-proxy-type').value = p.type;
+  $('edit-proxy-name').value = p.name || '';
+  $('edit-main-fields').classList.toggle('hidden', isBackend);
+  $('edit-backend-fields').classList.toggle('hidden', !isBackend);
+
+  if (isBackend) {
+    $('edit-proxy-bind-host').value = p.host || '0.0.0.0';
+    $('edit-proxy-public-host').value = p.publicHost || '';
+    $('edit-proxy-port-backend').value = p.pluginPort || '';
+    $('edit-proxy-tcp-ports').value = (p.runningTcpPorts || []).join(', ');
+    $('edit-proxy-udp-ports').value = (p.runningUdpPorts || []).join(', ');
+  } else {
+    $('edit-proxy-host').value = p.host || '';
+    $('edit-proxy-port-main').value = p.pluginPort || '';
+  }
+  openModal('modal-edit-proxy');
 };
 
 window.regenSecret = async (proxyId) => {
@@ -422,6 +446,34 @@ $('form-proxy').addEventListener('submit', async (e) => {
   $('proxy-type-input').dispatchEvent(new Event('change'));
   await selectGroup(state.activeGroupId);
   if (data.proxy?.id) window.openSecret(data.proxy.id);
+});
+
+$('form-edit-proxy').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const proxyId = $('edit-proxy-id').value;
+  const type = $('edit-proxy-type').value;
+  const isBackend = type === 'backendproxy';
+  const payload = isBackend
+    ? {
+        name: $('edit-proxy-name').value.trim(),
+        host: $('edit-proxy-bind-host').value.trim() || '0.0.0.0',
+        publicHost: $('edit-proxy-public-host').value.trim(),
+        pluginPort: parseInt($('edit-proxy-port-backend').value, 10),
+        runningTcpPorts: $('edit-proxy-tcp-ports').value.trim(),
+        runningUdpPorts: $('edit-proxy-udp-ports').value.trim(),
+      }
+    : {
+        name: $('edit-proxy-name').value.trim(),
+        host: $('edit-proxy-host').value.trim(),
+        pluginPort: parseInt($('edit-proxy-port-main').value, 10),
+      };
+
+  await api(`/api/proxies/${encodeURIComponent(proxyId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+  closeModal('modal-edit-proxy');
+  await selectGroup(state.activeGroupId);
 });
 
 boot();

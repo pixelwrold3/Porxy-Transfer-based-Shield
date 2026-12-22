@@ -205,6 +205,48 @@
     </div>
   </div>
 
+  <!-- EDIT PROXY MODAL -->
+  <div id="modal-edit-proxy" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Edit Proxy</h3>
+        <button class="modal-close" data-close="modal-edit-proxy">&times;</button>
+      </div>
+      <form id="form-edit-proxy">
+        <input type="hidden" id="edit-proxy-id" />
+        <input type="hidden" id="edit-proxy-type" />
+
+        <label>Proxy Name</label>
+        <input type="text" id="edit-proxy-name" required />
+
+        <div id="edit-main-fields">
+          <label>Machine IP</label>
+          <input type="text" id="edit-proxy-host" />
+          <label>Plugin Additional Port</label>
+          <input type="number" id="edit-proxy-port-main" min="1" max="65535" />
+        </div>
+
+        <div id="edit-backend-fields" class="hidden">
+          <label>Plugin Bind IP (default 0.0.0.0)</label>
+          <input type="text" id="edit-proxy-bind-host" placeholder="0.0.0.0" />
+          <label>Public IP (optional — for remote mainproxy)</label>
+          <input type="text" id="edit-proxy-public-host" />
+          <label>Plugin Additional Port</label>
+          <input type="number" id="edit-proxy-port-backend" min="1" max="65535" />
+          <label>Game Running TCP Port(s) (comma separated)</label>
+          <input type="text" id="edit-proxy-tcp-ports" placeholder="e.g. 25565, 25566" />
+          <label>Game Running UDP Port(s) (optional, e.g. Geyser)</label>
+          <input type="text" id="edit-proxy-udp-ports" placeholder="e.g. 19132" />
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="modal-edit-proxy">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- CONFIG / SECRET MODAL -->
   <div id="modal-secret" class="modal hidden">
     <div class="modal-card modal-wide">
