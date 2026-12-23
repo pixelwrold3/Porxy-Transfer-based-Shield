@@ -182,6 +182,7 @@
             <p class="muted">Kernel-level L3/L4 DDoS shield — strictly scoped to your protected ports &amp; ranges only.</p>
           </div>
           <div class="header-actions">
+            <button id="btn-open-atk-wl-modal" class="btn btn-ghost btn-sm">+ Whitelist IP</button>
             <button id="btn-open-atk-block-modal" class="btn btn-danger btn-sm">+ Block IP</button>
             <button id="btn-open-rule-modal" class="btn btn-primary">+ Add Port / Range</button>
           </div>
@@ -275,6 +276,29 @@
               </thead>
               <tbody id="atk-rules-tbody">
                 <tr><td colspan="7" class="empty-cell">No protected ports yet. Click <strong>+ Add Port / Range</strong> to enable shield.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- TRUSTED WHITELIST IPS (BYPASS ALL SHIELD LIMITS) -->
+        <section class="panel-card">
+          <div class="card-head">
+            <h3>Trusted Whitelist IPs (Bypass Shield)</h3>
+            <span class="muted small">Your personal IP / VPS proxy IPs added here are NEVER rate-limited or blocked</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>IP Address</th>
+                  <th>Note / Label</th>
+                  <th>Added At</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="atk-whitelist-tbody">
+                <tr><td colspan="4" class="empty-cell">No trusted whitelist IPs yet. Click <strong>+ Whitelist IP</strong> to bypass limits.</td></tr>
               </tbody>
             </table>
           </div>
@@ -511,6 +535,26 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close="modal-atk-rule">Cancel</button>
           <button type="submit" class="btn btn-primary">Save &amp; Apply Kernel Rule</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- TRUSTED WHITELIST IP MODAL -->
+  <div id="modal-atk-wl" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Add Trusted Whitelist IP</h3>
+        <button class="modal-close" data-close="modal-atk-wl">&times;</button>
+      </div>
+      <form id="form-atk-wl">
+        <label>IP Address (personal IP / VPS proxy IP)</label>
+        <input type="text" id="atk-wl-ip" placeholder="e.g. 137.23.61.116" required />
+        <label>Note / Label</label>
+        <input type="text" id="atk-wl-note" placeholder="e.g. My Personal IP / Main Proxy VPS" />
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="modal-atk-wl">Cancel</button>
+          <button type="submit" class="btn btn-primary">Whitelist &amp; Unban Now</button>
         </div>
       </form>
     </div>

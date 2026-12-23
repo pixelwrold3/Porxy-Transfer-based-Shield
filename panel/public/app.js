@@ -8,7 +8,7 @@ const state = {
   currentSecretObj: null,
   activeSection: 'groups', // 'groups' | 'attack'
   attackRange: '12h',
-  attackData: { driver: 'mock', live: {}, rules: [], blockedIps: [], metrics: { points: [], rangePeakDrop: 0 }, events: [] },
+  attackData: { driver: 'mock', live: {}, rules: [], whitelistIps: [], blockedIps: [], metrics: { points: [], rangePeakDrop: 0 }, events: [] },
   chartMeta: null,
 };
 
@@ -629,9 +629,32 @@ function updateAttackBannerBadge() {
 function renderAttackAll() {
   renderAttackLiveStats();
   renderAttackRules();
+  renderAttackWhitelist();
   renderAttackBlocked();
   renderAttackChart();
   renderAttackConsole();
+}
+
+function renderAttackWhitelist() {
+  const tbody = $('atk-whitelist-tbody');
+  if (!tbody) return;
+  const list = state.attackData.whitelistIps || [];
+  if (list.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="4" class="empty-cell">No trusted whitelist IPs yet. Click <strong>+ Whitelist IP</strong> to bypass limits.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = list
+    .map((w) => `
+      <tr>
+        <td><code>${escapeHtml(w.ip)}</code></td>
+        <td style="font-family:inherit;">${escapeHtml(w.note || 'Trusted IP')}</td>
+        <td style="font-size:11px;">${w.addedAt ? escapeHtml(new Date(w.addedAt).toLocaleString()) : '-'}</td>
+        <td>
+          <button class="btn btn-danger btn-sm" onclick="window.removeAtkWl('${escapeHtml(w.id)}')">Remove</button>
+        </td>
+      </tr>
+    `)
+    .join('');
 }
 
 function renderAttackLiveStats() {
@@ -732,7 +755,10 @@ function renderAttackBlocked() {
           <td style="font-size:11px;">${escapeHtml(when)}</td>
           <td>${statusBadge}</td>
           <td>
-            ${b.active ? `<button class="btn btn-primary btn-sm" onclick="window.unblockAtkIp('${escapeHtml(b.id)}')">Unblock</button>` : '-'}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${b.active ? `<button class="btn btn-primary btn-sm" onclick="window.unblockAtkIp('${escapeHtml(b.id)}')">Unblock</button>` : ''}
+              <button class="btn btn-ghost btn-sm" onclick="window.trustAtkIp('${escapeHtml(b.ip)}')">Whitelist</button>
+            </div>
           </td>
         </tr>
       `;
@@ -944,6 +970,34 @@ window.toggleAtkRule = async (ruleId, enabled) => {
 window.delAtkRule = async (ruleId) => {
   if (!confirm('Remove this protected port rule from kernel firewall?')) return;
   await api(`/api/attack/rules/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
+  await loadAttackOverview();
+};
+
+$('btn-open-atk-wl-modal').addEventListener('click', () => openModal('modal-atk-wl'));
+$('form-atk-wl').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  await api('/api/attack/whitelist', {
+    method: 'POST',
+    body: JSON.stringify({
+      ip: $('atk-wl-ip').value.trim(),
+      note: $('atk-wl-note').value.trim() || 'Trusted IP / Proxy',
+    }),
+  });
+  $('form-atk-wl').reset();
+  closeModal('modal-atk-wl');
+  await loadAttackOverview();
+});
+
+window.removeAtkWl = async (wlId) => {
+  await api(`/api/attack/whitelist/${encodeURIComponent(wlId)}`, { method: 'DELETE' });
+  await loadAttackOverview();
+};
+
+window.trustAtkIp = async (ip) => {
+  await api('/api/attack/whitelist', {
+    method: 'POST',
+    body: JSON.stringify({ ip, note: 'Whitelisted from Blocked list' }),
+  });
   await loadAttackOverview();
 };
 

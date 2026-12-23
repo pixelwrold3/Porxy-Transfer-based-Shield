@@ -156,7 +156,9 @@ class AttackProtectionEngine {
     this.state = safeReadJson(STATE_FILE, {
       rules: [],
       blockedIps: [], // { id, ip, attackType, reason, ruleName, portLabel, packets, blockedAt, expiresAt, active, geo }
+      whitelistIps: [], // { id, ip, note, addedAt }
     });
+    if (!Array.isArray(this.state.whitelistIps)) this.state.whitelistIps = [];
     this.geoCache = safeReadJson(GEO_FILE, {});
     this.metrics = safeReadJson(METRICS_FILE, {
       minute: [], // last 24h (up to 1440 points): { ts, livePps, dropPps, rxMbps, peakDropPps, blockedCount }
@@ -263,8 +265,10 @@ class AttackProtectionEngine {
       await runCmd('nft', ['add', 'table', 'inet', this.table]);
     }
 
-    // Named sets for auto-banned & manually blocked IPs
+    // Named sets for trusted whitelist (bypass), auto-banned & manually blocked IPs
     for (const [name, type, flags] of [
+      ['atk_wl4', 'ipv4_addr', ''],
+      ['atk_wl6', 'ipv6_addr', ''],
       ['atk_ban4', 'ipv4_addr', 'flags timeout;'],
       ['atk_ban6', 'ipv6_addr', 'flags timeout;'],
       ['atk_perm4', 'ipv4_addr', ''],
@@ -340,7 +344,8 @@ class AttackProtectionEngine {
       const ppsLimit = Math.max(1, parseInt(rule.ppsLimit, 10) || 200);
       const burst = Math.max(1, parseInt(rule.burst, 10) || 40);
       const connLimit = Math.max(1, parseInt(rule.connLimit, 10) || 12);
-      const banSec = Math.max(10, parseInt(rule.banSeconds, 10) || 300);
+      // Clamp ban timeout to 46 days (nftables uint32 ms max is ~49.7 days)
+      const banSec = Math.min(4000000, Math.max(10, parseInt(rule.banSeconds, 10) || 300));
       const banTo = `${banSec}s`;
 
       const doTcp = rule.proto === 'tcp' || rule.proto === 'both';
@@ -350,6 +355,10 @@ class AttackProtectionEngine {
         const pSpec = r.nft; // e.g. "25565" or "19132-19140"
 
         if (doTcp) {
+          // 0. TRUSTED WHITELIST BYPASS (always accepted, never rate-limited or auto-banned!)
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip', 'saddr', '@atk_wl4', 'counter', 'name', 'pass_pkts', 'accept']);
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip6', 'saddr', '@atk_wl6', 'counter', 'name', 'pass_pkts', 'accept']);
+
           // 1. Permanently / auto-banned IPs dropped ONLY on this port/range
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip', 'saddr', '@atk_perm4', 'counter', 'name', 'ban_drop', 'drop']);
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip6', 'saddr', '@atk_perm6', 'counter', 'name', 'ban_drop', 'drop']);
@@ -406,6 +415,10 @@ class AttackProtectionEngine {
         }
 
         if (doUdp) {
+          // 0. TRUSTED WHITELIST BYPASS (always accepted, never rate-limited or auto-banned!)
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip', 'saddr', '@atk_wl4', 'counter', 'name', 'pass_pkts', 'accept']);
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip6', 'saddr', '@atk_wl6', 'counter', 'name', 'pass_pkts', 'accept']);
+
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip', 'saddr', '@atk_perm4', 'counter', 'name', 'ban_drop', 'drop']);
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip6', 'saddr', '@atk_perm6', 'counter', 'name', 'ban_drop', 'drop']);
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip', 'saddr', '@atk_ban4', 'counter', 'name', 'ban_drop', 'drop']);
@@ -444,11 +457,43 @@ class AttackProtectionEngine {
       }
     }
 
+    // Re-apply trusted whitelist IPs in kernel bypass set
+    for (const w of this.state.whitelistIps) {
+      if (w.ip) await this.kernelWhitelistAdd(w.ip).catch(() => {});
+    }
+
     // Re-apply permanent manual blocks in kernel set
     for (const b of this.state.blockedIps) {
-      if (b.active && b.permanent && b.ip) {
+      if (b.active && b.permanent && b.ip && !this.isWhitelistedIp(b.ip)) {
         await this.kernelBanIp(b.ip, 0).catch(() => {});
       }
+    }
+  }
+
+  isWhitelistedIp(ip) {
+    return this.state.whitelistIps.some((w) => w.ip === ip);
+  }
+
+  async kernelWhitelistAdd(rawIp) {
+    const parsed = normalizeIp(rawIp);
+    if (!parsed) throw new Error('Invalid IP');
+    if (this.driver !== 'nftables') return;
+    const { ip, family } = parsed;
+    const setName = family === 6 ? 'atk_wl6' : 'atk_wl4';
+    await runCmd('nft', ['add', 'element', 'inet', this.table, setName, `{ ${ip} }`]);
+    await this.kernelUnbanIp(ip);
+  }
+
+  async kernelWhitelistRemove(rawIp) {
+    const parsed = normalizeIp(rawIp);
+    if (!parsed) return;
+    if (this.driver !== 'nftables') return;
+    const { ip, family } = parsed;
+    const setName = family === 6 ? 'atk_wl6' : 'atk_wl4';
+    try {
+      await runCmd('nft', ['delete', 'element', 'inet', this.table, setName, `{ ${ip} }`]);
+    } catch {
+      // ignore if absent
     }
   }
 
@@ -771,10 +816,51 @@ class AttackProtectionEngine {
     return {
       ...this.getLiveSummary(),
       rules: this.state.rules,
+      whitelistIps: this.state.whitelistIps,
       blockedIps: this.state.blockedIps.slice(0, 300),
       metrics: this.getMetricsForRange(range),
       events: this.events.slice(-150),
     };
+  }
+
+  // Trusted Whitelist CRUD (bypass ALL rate limits / auto-bans)
+  async addWhitelistIp({ ip, note }) {
+    const norm = normalizeIp(ip);
+    if (!norm) throw new Error('Invalid IP address');
+
+    let entry = this.state.whitelistIps.find((w) => w.ip === norm.ip);
+    if (entry) {
+      if (note !== undefined) entry.note = String(note || '').trim();
+    } else {
+      entry = {
+        id: `wl_${crypto.randomBytes(5).toString('hex')}`,
+        ip: norm.ip,
+        note: String(note || 'Trusted IP / Proxy').trim(),
+        addedAt: Date.now(),
+      };
+      this.state.whitelistIps.unshift(entry);
+    }
+
+    // Automatically clear any active ban for this newly trusted IP
+    this.seenBanIps.delete(norm.ip);
+    for (const b of this.state.blockedIps) {
+      if (b.ip === norm.ip && b.active) b.active = false;
+    }
+
+    await this.kernelWhitelistAdd(norm.ip);
+    safeWriteJson(STATE_FILE, this.state);
+    this.addEvent('SUCCESS', 'WHITELIST', `TRUSTED IP ADDED ${norm.ip} (${entry.note}) — bypassed all shield limits [${this.driver}]`);
+    return entry;
+  }
+
+  async removeWhitelistIp(wlId) {
+    const idx = this.state.whitelistIps.findIndex((w) => w.id === wlId);
+    if (idx === -1) return null;
+    const [removed] = this.state.whitelistIps.splice(idx, 1);
+    await this.kernelWhitelistRemove(removed.ip);
+    safeWriteJson(STATE_FILE, this.state);
+    this.addEvent('WARN', 'WHITELIST', `Removed trusted IP ${removed.ip} from shield bypass`);
+    return removed;
   }
 
   // Rules CRUD
@@ -793,7 +879,7 @@ class AttackProtectionEngine {
       ppsLimit: Math.max(1, parseInt(ppsLimit, 10) || 200),
       burst: Math.max(1, parseInt(burst, 10) || 40),
       connLimit: Math.max(1, parseInt(connLimit, 10) || 12),
-      banSeconds: Math.max(10, parseInt(banSeconds, 10) || 300),
+      banSeconds: Math.min(4000000, Math.max(10, parseInt(banSeconds, 10) || 300)),
       enabled: enabled !== false,
       createdAt: Date.now(),
     };
@@ -819,7 +905,7 @@ class AttackProtectionEngine {
     if (patch.ppsLimit !== undefined) rule.ppsLimit = Math.max(1, parseInt(patch.ppsLimit, 10) || 200);
     if (patch.burst !== undefined) rule.burst = Math.max(1, parseInt(patch.burst, 10) || 40);
     if (patch.connLimit !== undefined) rule.connLimit = Math.max(1, parseInt(patch.connLimit, 10) || 12);
-    if (patch.banSeconds !== undefined) rule.banSeconds = Math.max(10, parseInt(patch.banSeconds, 10) || 300);
+    if (patch.banSeconds !== undefined) rule.banSeconds = Math.min(4000000, Math.max(10, parseInt(patch.banSeconds, 10) || 300));
     if (patch.enabled !== undefined) rule.enabled = Boolean(patch.enabled);
 
     safeWriteJson(STATE_FILE, this.state);
@@ -842,6 +928,9 @@ class AttackProtectionEngine {
   async manualBlockIp({ ip, attackType, reason, durationSeconds }) {
     const norm = normalizeIp(ip);
     if (!norm) throw new Error('Invalid IP address');
+    if (this.isWhitelistedIp(norm.ip)) {
+      throw new Error(`IP ${norm.ip} is in Trusted Whitelist — remove it from whitelist first`);
+    }
     const dur = Math.max(0, parseInt(durationSeconds, 10) || 0); // 0 = permanent
     const permanent = dur === 0;
     const aType = String(attackType || 'MANUAL_BLOCK').toUpperCase();

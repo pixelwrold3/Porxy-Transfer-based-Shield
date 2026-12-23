@@ -449,6 +449,23 @@ panelApp.delete('/api/attack/rules/:ruleId', auth.requireAdmin, async (req, res)
   res.json({ ok: true });
 });
 
+panelApp.post('/api/attack/whitelist', auth.requireAdmin, async (req, res) => {
+  try {
+    const entry = await attackEngine.addWhitelistIp(req.body || {});
+    broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+    res.status(201).json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+panelApp.delete('/api/attack/whitelist/:wlId', auth.requireAdmin, async (req, res) => {
+  const removed = await attackEngine.removeWhitelistIp(req.params.wlId);
+  if (!removed) return res.status(404).json({ error: 'Whitelist entry not found' });
+  broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+  res.json({ ok: true });
+});
+
 panelApp.post('/api/attack/block', auth.requireAdmin, async (req, res) => {
   try {
     const entry = await attackEngine.manualBlockIp(req.body || {});
