@@ -55,6 +55,8 @@ public class BackendProxyHandler {
     private final Map<String, String> onlineHere = new ConcurrentHashMap<>();
     // Single-use cryptographic transfer tokens (token -> TokenEntry)
     private final Map<String, TokenEntry> pendingTokens = new ConcurrentHashMap<>();
+    // Players with an active fresh transfer window from mainproxy /practice (lowercase uuid -> expiresAt ms)
+    private final Map<String, Long> pendingTransfers = new ConcurrentHashMap<>();
 
     public BackendProxyHandler(ProxyServer server, Logger logger, ConfigManager config, PanelClient panel) {
         this.server = server;
@@ -99,6 +101,12 @@ public class BackendProxyHandler {
         if (token != null && !token.isBlank()) {
             long ttlMs = Math.max(15, config.graceSeconds + 7) * 1000L;
             pendingTokens.put(token, new TokenEntry(key, username != null ? username : "", ip, System.currentTimeMillis() + ttlMs));
+        }
+
+        boolean isTransfer = body != null && body.has("transfer") && body.get("transfer").getAsBoolean();
+        if (isTransfer) {
+            long ttlMs = Math.max(15, config.graceSeconds + 7) * 1000L;
+            pendingTransfers.put(key, System.currentTimeMillis() + ttlMs);
         }
 
         // Immediately tell Web Panel (same VM) to kernel-whitelist the IP on running port(s)
@@ -173,6 +181,28 @@ public class BackendProxyHandler {
                 ));
             }
             return;
+        }
+
+        // Block duplicate login if the player is still actively online on mainproxy
+        // AND did NOT trigger a fresh /practice (transfers_command.yml) transfer.
+        long nowMs = System.currentTimeMillis();
+        Long transferExp = pendingTransfers.remove(matched.uuid);
+        boolean hasFreshTransfer = transferExp != null && nowMs < transferExp;
+        if (!hasFreshTransfer) {
+            // Check Web Panel live presence for mainproxy
+            JsonObject mainOnline = panel.checkOnlineInPanel("mainproxy", username, uuid);
+            if (mainOnline != null && mainOnline.has("online") && mainOnline.get("online").getAsBoolean()) {
+                event.setResult(ResultedEvent.ComponentResult.denied(
+                        ProxyShieldPlugin.brandedKick("You are already online!")
+                ));
+                logger.warn("[Shield] BLOCKED duplicate backendproxy join: {} ({}) is still online on mainproxy", username, uuid);
+                async.submit(() -> panel.pushLog(
+                        "WARN",
+                        "CROSS_PROXY_DENY",
+                        "Blocked backendproxy join: USER=" + username + " UID=" + uuid + " IP=" + ip + " (already online on mainproxy)"
+                ));
+                return;
+            }
         }
 
         // Clean up any stale ghost session on THIS backendproxy for a legitimately verified player
@@ -288,8 +318,9 @@ public class BackendProxyHandler {
      */
     public void mutualSyncSweep() {
         long now = System.currentTimeMillis();
-        // Clean up expired single-use transfer tokens
+        // Clean up expired single-use transfer tokens & transfer windows
         pendingTokens.entrySet().removeIf(e -> now >= e.getValue().expiresAt);
+        pendingTransfers.entrySet().removeIf(e -> now >= e.getValue());
 
         List<PanelClient.PeerInfo> mainPeers = panel.getPeersByType("mainproxy");
 

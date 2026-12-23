@@ -82,7 +82,14 @@ public class MainProxyHandler {
         if (panelOnline != null && panelOnline.has("online") && panelOnline.get("online").getAsBoolean()) {
             String pName = panelOnline.has("proxyName") ? panelOnline.get("proxyName").getAsString() : "backendproxy";
             denyAlreadyOnline(event, player, username, uuid, pName);
+            return;
         }
+        if (panelOnline == null && config.debug) {
+            logger.warn("[Shield] Web Panel /v1/plugin/is-online returned null (check if panel is updated & restarted)");
+        }
+
+        // Report live presence on mainproxy immediately so backendproxy blocks duplicate direct joins
+        async.submit(() -> panel.pushPresence("join", uuid, username));
     }
 
     private void denyAlreadyOnline(LoginEvent event, Player player, String username, String uuid, String proxyName) {
@@ -129,6 +136,7 @@ public class MainProxyHandler {
     public void onDisconnect(DisconnectEvent event) {
         Player player = event.getPlayer();
         String uuid = player.getUniqueId().toString().toLowerCase();
+        async.submit(() -> panel.pushPresence("leave", uuid, player.getUsername()));
         PlayerEntry entry = players.get(uuid);
         if (entry == null) return;
 
@@ -236,6 +244,8 @@ public class MainProxyHandler {
                 panel.registerTransferToken(token, finalEntry.ip, finalEntry.uuid, finalEntry.username, ttlSeconds);
                 // 2) Push token + whitelist directly to backendproxy peer(s)
                 pushAllowToBackends(finalEntry, true, token);
+                // 3) Clear live mainproxy presence right before transfer packet so backendproxy allows it cleanly
+                panel.pushPresence("leave", finalEntry.uuid, finalEntry.username);
 
                 player.sendMessage(Component.text("Transferring to " + targetCmd.command + "...", NamedTextColor.GREEN));
                 try {
