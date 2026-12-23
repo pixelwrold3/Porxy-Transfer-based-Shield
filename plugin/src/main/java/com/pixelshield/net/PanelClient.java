@@ -127,9 +127,29 @@ public class PanelClient {
         }
     }
 
+    public void registerTransferToken(String token, String ip, String uuid, String username, int ttlSeconds) {
+        try {
+            JsonObject body = new JsonObject();
+            body.addProperty("token", token);
+            body.addProperty("ip", ip);
+            body.addProperty("uuid", uuid);
+            body.addProperty("username", username);
+            body.addProperty("ttlSeconds", ttlSeconds);
+            postJson("/v1/plugin/transfer-token", body);
+        } catch (Exception ignored) {
+        }
+    }
+
     public JsonObject verifyPlayer(String ip, String username, String uuid) {
+        return verifyPlayer(ip, username, uuid, null);
+    }
+
+    public JsonObject verifyPlayer(String ip, String username, String uuid, String token) {
         try {
             String qs = "ip=" + encode(ip) + "&username=" + encode(username) + "&uuid=" + encode(uuid);
+            if (token != null && !token.isBlank()) {
+                qs += "&token=" + encode(token);
+            }
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(baseUrl() + "/v1/plugin/verify?" + qs))
                     .timeout(Duration.ofSeconds(2))

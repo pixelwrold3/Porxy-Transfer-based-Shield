@@ -590,13 +590,83 @@ pluginApp.post('/v1/plugin/whitelist', requirePluginAuth, async (req, res) => {
   return res.json({ ok: true, ip: norm.ip, uuid, username: username || '' });
 });
 
-// Verify if (ip + username/uuid) is currently whitelisted anywhere in the group.
-// Called by backendproxy on LoginEvent as a <1ms local fallback if peer-to-peer push didn't arrive.
+// =========================================================================
+// Single-Use Transfer Tokens (Layer 3: blocks same-IP / CGNAT OP spoofing)
+// =========================================================================
+const transferTokens = new Map(); // token -> { groupId, uuid, username, ip, expiresAt }
+
+function isPrivateOrLoopbackIp(ip) {
+  if (!ip) return false;
+  if (ip === '127.0.0.1' || ip === '::1') return true;
+  if (ip.startsWith('10.') || ip.startsWith('192.168.')) return true;
+  if (ip.startsWith('172.')) {
+    const second = parseInt(ip.split('.')[1], 10);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [tok, info] of transferTokens.entries()) {
+    if (now >= info.expiresAt) transferTokens.delete(tok);
+  }
+}, 10000);
+
+// Store a single-use cryptographic transfer token from mainproxy (TTL default 15s)
+pluginApp.post('/v1/plugin/transfer-token', requirePluginAuth, async (req, res) => {
+  const proxy = req.proxy;
+  const { token, uuid, username, ip, ttlSeconds } = req.body || {};
+  const norm = normalizeIp(ip);
+  if (!token || typeof token !== 'string' || token.length < 16 || !norm || !uuid) {
+    return res.status(400).json({ error: 'Valid token, ip, and uuid are required' });
+  }
+
+  const blocked = store.isBlocked(proxy.groupId, { ip: norm.ip, uuid, username });
+  if (blocked) {
+    logAndBroadcast(
+      proxy.groupId,
+      'ERROR',
+      'BLOCKED_DENY',
+      `Refused transfer token for permanently blocked entry: IP=${norm.ip} UID=${uuid} USER=${username || '-'}`
+    );
+    return res.status(403).json({ error: 'Permanently blocked', reason: blocked.reason });
+  }
+
+  const ttlMs = Math.min(60, Math.max(5, parseInt(ttlSeconds, 10) || 15)) * 1000;
+  transferTokens.set(token, {
+    groupId: proxy.groupId,
+    uuid: String(uuid).toLowerCase(),
+    username: String(username || ''),
+    ip: norm.ip,
+    expiresAt: Date.now() + ttlMs,
+  });
+
+  // Also ensure whitelist & kernel allowlist are active immediately
+  store.upsertWhitelistSession(proxy.groupId, {
+    proxyId: proxy.id,
+    proxyName: proxy.name,
+    proxyType: proxy.type,
+    uuid,
+    username: username || '',
+    ip: norm.ip,
+    state: 'ACTIVE',
+  });
+  if (proxy.type !== 'backendproxy') {
+    await kernelAllowForGroup(proxy.groupId, norm.ip, username || '-', uuid, proxy);
+  }
+  broadcastGroupSnapshot(proxy.groupId);
+  return res.json({ ok: true, ttlSeconds: Math.round(ttlMs / 1000) });
+});
+
+// Verify if (ip + username/uuid [+ optional single-use cookie token]) is allowed in the group.
+// Strict Layer 1: public IPs MUST exactly match the whitelisted IP (no cross-IP username spoofing!).
 pluginApp.get('/v1/plugin/verify', requirePluginAuth, (req, res) => {
   const proxy = req.proxy;
   const norm = normalizeIp(req.query.ip || '');
   const username = String(req.query.username || '').trim().toLowerCase();
   const uuid = String(req.query.uuid || '').trim().toLowerCase();
+  const token = String(req.query.token || '').trim();
 
   if (!norm) {
     return res.json({ ok: true, allowed: false, reason: 'invalid_ip' });
@@ -606,31 +676,43 @@ pluginApp.get('/v1/plugin/verify', requirePluginAuth, (req, res) => {
     return res.json({ ok: true, allowed: false, reason: 'permanently_blocked' });
   }
 
-  const entries = store.listWhitelistEntries(proxy.groupId);
-  // 1) Prefer exact IP + (username or uuid)
-  if (norm) {
-    for (const e of entries) {
-      if (e.ip !== norm.ip) continue;
-      const userMatch = username && String(e.username || '').toLowerCase() === username;
-      const uuidMatch = uuid && String(e.uuid || '').toLowerCase() === uuid;
-      if (userMatch || uuidMatch) {
-        return res.json({
-          ok: true,
-          allowed: true,
-          entry: { uuid: e.uuid, username: e.username, ip: e.ip, state: e.state },
-        });
-      }
+  const privateIp = isPrivateOrLoopbackIp(norm.ip);
+
+  // Layer 3: One-time transfer token check (if provided)
+  if (token) {
+    const info = transferTokens.get(token);
+    if (!info || Date.now() >= info.expiresAt || info.groupId !== proxy.groupId) {
+      return res.json({ ok: true, allowed: false, reason: 'invalid_or_expired_token' });
     }
+    const userMatch = username && info.username.toLowerCase() === username;
+    const uuidMatch = uuid && info.uuid === uuid;
+    const ipMatch = privateIp || info.ip === norm.ip;
+    if (!((userMatch || uuidMatch) && ipMatch)) {
+      return res.json({ ok: true, allowed: false, reason: 'token_mismatch' });
+    }
+    // Single-use: consume immediately
+    transferTokens.delete(token);
+    return res.json({
+      ok: true,
+      allowed: true,
+      via: 'cookie_token',
+      entry: { uuid: info.uuid, username: info.username, ip: info.ip, state: 'ACTIVE' },
+    });
   }
-  // 2) Fallback: match whitelisted username or uuid directly (handles Docker/NAT IP differences;
-  //    kernel nftables already drops every non-whitelisted public IP)
+
+  // Layer 1: Strict IP + (username or uuid) match.
+  // Username-only fallback is STRICTLY restricted to private Docker/NAT bridge IPs.
+  const entries = store.listWhitelistEntries(proxy.groupId);
   for (const e of entries) {
     const userMatch = username && String(e.username || '').toLowerCase() === username;
     const uuidMatch = uuid && String(e.uuid || '').toLowerCase() === uuid;
-    if (userMatch || uuidMatch) {
+    if (!(userMatch || uuidMatch)) continue;
+
+    if (e.ip === norm.ip || privateIp) {
       return res.json({
         ok: true,
         allowed: true,
+        via: e.ip === norm.ip ? 'strict_ip_user' : 'private_nat_user',
         entry: { uuid: e.uuid, username: e.username, ip: e.ip, state: e.state },
       });
     }

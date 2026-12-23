@@ -8,12 +8,14 @@ import com.velocitypowered.api.event.ResultedEvent;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.connection.LoginEvent;
+import com.velocitypowered.api.event.player.CookieReceiveEvent;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.slf4j.Logger;
 
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -32,10 +34,26 @@ public class BackendProxyHandler {
     private final PanelClient panel;
     private final ExecutorService async = Executors.newCachedThreadPool();
 
+    private static class TokenEntry {
+        final String uuid;
+        final String username;
+        final String ip;
+        final long expiresAt;
+
+        TokenEntry(String uuid, String username, String ip, long expiresAt) {
+            this.uuid = uuid.toLowerCase();
+            this.username = username;
+            this.ip = ip;
+            this.expiresAt = expiresAt;
+        }
+    }
+
     // Whitelisted entries synced from mainproxy (keyed by lowercase UUID)
     private final Map<String, PlayerEntry> whitelist = new ConcurrentHashMap<>();
     // Currently connected players on THIS backendproxy (lowercase UUID -> ip)
     private final Map<String, String> onlineHere = new ConcurrentHashMap<>();
+    // Single-use cryptographic transfer tokens (token -> TokenEntry)
+    private final Map<String, TokenEntry> pendingTokens = new ConcurrentHashMap<>();
 
     public BackendProxyHandler(ProxyServer server, Logger logger, ConfigManager config, PanelClient panel) {
         this.server = server;
@@ -59,6 +77,7 @@ public class BackendProxyHandler {
         String uuid = getStr(body, "uuid");
         String username = getStr(body, "username");
         String ip = getStr(body, "ip");
+        String token = getStr(body, "token");
         if (uuid == null || ip == null) {
             JsonObject err = new JsonObject();
             err.addProperty("ok", false);
@@ -75,6 +94,11 @@ public class BackendProxyHandler {
             existing.usedOnBackend = false; // fresh authorization from mainproxy / /transfer
             return existing;
         });
+
+        if (token != null && !token.isBlank()) {
+            long ttlMs = Math.max(15, config.graceSeconds + 7) * 1000L;
+            pendingTokens.put(token, new TokenEntry(key, username != null ? username : "", ip, System.currentTimeMillis() + ttlMs));
+        }
 
         // Immediately tell Web Panel (same VM) to kernel-whitelist the IP on running port(s)
         async.submit(() -> panel.whitelist(entry.ip, entry.uuid, entry.username, "ACTIVE"));
@@ -118,11 +142,12 @@ public class BackendProxyHandler {
 
         if (!config.hasConfiguredSecret()) return;
 
-        // 1) Check local whitelist first (matches IP + username/uuid, or username/uuid behind Docker/NAT)
+        // Layer 1: Strict IP + (username/uuid) check.
+        // Cross-IP username-only matching is ONLY permitted when the socket IP is a private Docker/NAT bridge IP.
         PlayerEntry matched = findAllowedEntry(ip, username, uuid);
 
-        // 2) Fallback: ask local Web Panel (<1ms on 127.0.0.1) in case direct peer-to-peer port was blocked/unreachable
-        if ((matched == null || matched.usedOnBackend) && ip != null) {
+        // Layer 2: Fallback check on local Web Panel (<1ms on 127.0.0.1) with the exact same strict IP rule.
+        if (matched == null && ip != null) {
             JsonObject panelRes = panel.verifyPlayer(ip, username, uuid);
             if (panelRes != null && panelRes.has("allowed") && panelRes.get("allowed").getAsBoolean()) {
                 JsonObject e = panelRes.has("entry") && panelRes.get("entry").isJsonObject()
@@ -130,11 +155,7 @@ public class BackendProxyHandler {
                 String eUuid = (e != null && e.has("uuid")) ? e.get("uuid").getAsString() : uuid;
                 String eUser = (e != null && e.has("username")) ? e.get("username").getAsString() : username;
                 matched = new PlayerEntry(eUuid, eUser, ip, "mainproxy");
-                matched.usedOnBackend = false;
                 whitelist.put(matched.uuid, matched);
-                if (config.debug) {
-                    logger.info("[Shield] Verified {} ({}) ip={} via Web Panel", username, uuid, ip);
-                }
             }
         }
 
@@ -153,6 +174,21 @@ public class BackendProxyHandler {
             return;
         }
 
+        // Layer 2b: Clean up any stale ghost session on THIS backendproxy for a legitimately verified player
+        // so Velocity does not kick them with "You are already connected to this proxy!"
+        server.getPlayer(username).ifPresent(ghost -> {
+            if (ghost != player) {
+                logger.info("[Shield] Clearing stale ghost session for {} on backendproxy", username);
+                ghost.disconnect(Component.text("Your session was transferred from the main proxy.", NamedTextColor.YELLOW));
+            }
+        });
+
+        // Layer 3: Request single-use transfer cookie (blocks same-IP / CGNAT OP spoofing on Java 1.20.5+)
+        try {
+            player.requestCookie(MainProxyHandler.TRANSFER_COOKIE_KEY);
+        } catch (Throwable ignored) {
+        }
+
         matched.state = "ACTIVE";
         matched.source = "backendproxy";
         matched.lastSeen = System.currentTimeMillis();
@@ -163,6 +199,67 @@ public class BackendProxyHandler {
 
         if (config.debug) {
             logger.info("[Shield] Verified backendproxy login: {} ({}) from {}", username, uuid, ip);
+        }
+    }
+
+    @Subscribe
+    public void onCookieReceive(CookieReceiveEvent event) {
+        if (!MainProxyHandler.TRANSFER_COOKIE_KEY.equals(event.getOriginalKey())) {
+            return;
+        }
+        // Never leak the shield token cookie to backend Paper/Spigot servers
+        event.setResult(CookieReceiveEvent.ForwardResult.handled());
+
+        Player player = event.getPlayer();
+        String ip = MainProxyHandler.extractIp(player);
+        String username = player.getUsername();
+        String uuid = player.getUniqueId().toString().toLowerCase();
+        byte[] raw = event.getOriginalData();
+
+        if (raw == null || raw.length == 0) {
+            // Player arrived without the one-time transfer cookie (e.g. same-IP OP spoof or direct Reconnect)
+            if (config.verifyFailClosed) {
+                player.disconnect(Component.text("Access denied! Missing transfer token — please join via the main proxy.", NamedTextColor.RED));
+                logger.warn("[Shield] COOKIE_MISSING: user={} uuid={} ip={}", username, uuid, ip);
+                async.submit(() -> panel.pushLog(
+                        "ERROR",
+                        "COOKIE_DENY",
+                        "Blocked missing transfer cookie: USER=" + username + " UID=" + uuid + " IP=" + ip
+                ));
+            }
+            return;
+        }
+
+        String token = new String(raw, StandardCharsets.UTF_8).trim();
+        long now = System.currentTimeMillis();
+        boolean valid = false;
+
+        // Check local single-use token map first
+        TokenEntry local = pendingTokens.remove(token);
+        if (local != null && now < local.expiresAt) {
+            boolean userMatch = username.equalsIgnoreCase(local.username) || uuid.equalsIgnoreCase(local.uuid);
+            boolean ipMatch = isPrivateOrLoopbackIp(ip) || (ip != null && ip.equals(local.ip));
+            if (userMatch && ipMatch) {
+                valid = true;
+            }
+        }
+
+        // Fallback: validate + consume single-use token against local Web Panel
+        if (!valid && ip != null) {
+            JsonObject panelRes = panel.verifyPlayer(ip, username, uuid, token);
+            if (panelRes != null && panelRes.has("allowed") && panelRes.get("allowed").getAsBoolean()) {
+                valid = true;
+            }
+        }
+
+        if (!valid && config.verifyFailClosed) {
+            player.disconnect(Component.text("Access denied! Invalid or expired transfer token.", NamedTextColor.RED));
+            logger.warn("[Shield] COOKIE_INVALID: user={} uuid={} ip={}", username, uuid, ip);
+            async.submit(() -> panel.pushLog(
+                    "ERROR",
+                    "COOKIE_DENY",
+                    "Blocked invalid/expired transfer cookie: USER=" + username + " UID=" + uuid + " IP=" + ip
+            ));
         }
     }
 
@@ -192,6 +289,9 @@ public class BackendProxyHandler {
      */
     public void mutualSyncSweep() {
         long now = System.currentTimeMillis();
+        // Clean up expired single-use transfer tokens
+        pendingTokens.entrySet().removeIf(e -> now >= e.getValue().expiresAt);
+
         List<PanelClient.PeerInfo> mainPeers = panel.getPeersByType("mainproxy");
 
         for (PlayerEntry entry : new ArrayList<>(whitelist.values())) {
@@ -225,23 +325,37 @@ public class BackendProxyHandler {
     }
 
     private PlayerEntry findAllowedEntry(String ip, String username, String uuid) {
-        // First prefer exact IP + (username or uuid)
-        if (ip != null) {
-            for (PlayerEntry entry : whitelist.values()) {
-                if (!ip.equals(entry.ip)) continue;
-                boolean userMatch = username != null && username.equalsIgnoreCase(entry.username);
-                boolean uuidMatch = uuid != null && uuid.equalsIgnoreCase(entry.uuid);
-                if (userMatch || uuidMatch) return entry;
-            }
-        }
-        // Fallback: match whitelisted username or uuid directly (handles Docker/NAT IP differences;
-        // kernel nftables already drops every non-whitelisted public IP)
+        if (ip == null) return null;
+        boolean privateIp = isPrivateOrLoopbackIp(ip);
         for (PlayerEntry entry : whitelist.values()) {
             boolean userMatch = username != null && !username.isBlank() && username.equalsIgnoreCase(entry.username);
             boolean uuidMatch = uuid != null && !uuid.isBlank() && uuid.equalsIgnoreCase(entry.uuid);
-            if (userMatch || uuidMatch) return entry;
+            if (!(userMatch || uuidMatch)) continue;
+
+            // Strict: public IPs MUST match exactly (blocks cross-IP alt->Owner spoofing).
+            // Only private Docker/NAT bridge IPs skip exact IP equality.
+            if (ip.equals(entry.ip) || privateIp) {
+                return entry;
+            }
         }
         return null;
+    }
+
+    public static boolean isPrivateOrLoopbackIp(String ip) {
+        if (ip == null) return false;
+        if (ip.equals("127.0.0.1") || ip.equals("::1")) return true;
+        if (ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
+        if (ip.startsWith("172.")) {
+            String[] parts = ip.split("\\.");
+            if (parts.length >= 2) {
+                try {
+                    int second = Integer.parseInt(parts[1]);
+                    return second >= 16 && second <= 31;
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return false;
     }
 
     private String getStr(JsonObject obj, String key) {

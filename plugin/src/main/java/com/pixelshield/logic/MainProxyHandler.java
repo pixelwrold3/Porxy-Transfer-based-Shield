@@ -10,11 +10,14 @@ import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.player.ServerConnectedEvent;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
+import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.slf4j.Logger;
 
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -26,6 +29,9 @@ import java.util.concurrent.*;
  * and ask the Web Panel to kernel-whitelist IP.
  */
 public class MainProxyHandler {
+    public static final Key TRANSFER_COOKIE_KEY = Key.key("proxyshield", "transfer");
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+
     private final ProxyServer server;
     private final Logger logger;
     private final ConfigManager config;
@@ -107,13 +113,16 @@ public class MainProxyHandler {
         }
     }
 
-    private void pushAllowToBackends(PlayerEntry entry, boolean isTransfer) {
+    private void pushAllowToBackends(PlayerEntry entry, boolean isTransfer, String token) {
         JsonObject body = new JsonObject();
         body.addProperty("uuid", entry.uuid);
         body.addProperty("username", entry.username);
         body.addProperty("ip", entry.ip);
         body.addProperty("source", "mainproxy");
         body.addProperty("transfer", isTransfer);
+        if (token != null && !token.isBlank()) {
+            body.addProperty("token", token);
+        }
 
         List<PanelClient.PeerInfo> backends = panel.getPeersByType("backendproxy");
         boolean sentAny = false;
@@ -130,7 +139,15 @@ public class MainProxyHandler {
     }
 
     private void pushAllowToBackends(PlayerEntry entry) {
-        pushAllowToBackends(entry, false);
+        pushAllowToBackends(entry, false, null);
+    }
+
+    private String generateToken() {
+        byte[] bytes = new byte[32];
+        SECURE_RANDOM.nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : bytes) sb.append(String.format("%02x", b));
+        return sb.toString();
     }
 
     private void pushReleaseToBackends(PlayerEntry entry) {
@@ -170,12 +187,20 @@ public class MainProxyHandler {
             final PlayerEntry finalEntry = entry;
 
             async.submit(() -> {
+                int ttlSeconds = Math.max(15, config.graceSeconds + 7);
+                String token = generateToken();
                 finalEntry.state = "ACTIVE";
-                finalEntry.graceUntil = System.currentTimeMillis() + (config.graceSeconds * 1000L);
-                // 1) Persist in Web Panel first (guarantees /v1/plugin/verify fallback succeeds)
-                panel.whitelist(finalEntry.ip, finalEntry.uuid, finalEntry.username, "ACTIVE");
-                // 2) Push fresh transfer=true ticket directly to backendproxy peer(s)
-                pushAllowToBackends(finalEntry, true);
+                finalEntry.graceUntil = System.currentTimeMillis() + (ttlSeconds * 1000L);
+
+                // 1) Register one-time cryptographic token + whitelist in Web Panel first
+                panel.registerTransferToken(token, finalEntry.ip, finalEntry.uuid, finalEntry.username, ttlSeconds);
+                // 2) Push token + whitelist directly to backendproxy peer(s)
+                pushAllowToBackends(finalEntry, true, token);
+                // 3) Store single-use cookie in the player's client (1.20.5+ Java; safe try/catch for others)
+                try {
+                    player.storeCookie(TRANSFER_COOKIE_KEY, token.getBytes(StandardCharsets.UTF_8));
+                } catch (Throwable ignored) {
+                }
 
                 player.sendMessage(Component.text("Transferring to " + targetCmd.command + "...", NamedTextColor.GREEN));
                 try {
