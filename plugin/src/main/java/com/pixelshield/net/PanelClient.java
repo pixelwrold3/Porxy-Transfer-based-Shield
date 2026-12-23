@@ -63,6 +63,10 @@ public class PanelClient {
     }
 
     public JsonObject heartbeat(int playerCount, Collection<PlayerEntry> activePlayers) throws Exception {
+        return heartbeat(playerCount, activePlayers, Collections.emptyList());
+    }
+
+    public JsonObject heartbeat(int playerCount, Collection<PlayerEntry> activePlayers, Collection<JsonObject> onlinePlayers) throws Exception {
         JsonObject body = new JsonObject();
         body.addProperty("playerCount", playerCount);
 
@@ -77,12 +81,47 @@ public class PanelClient {
         }
         body.add("activePlayers", arr);
 
+        JsonArray onlineArr = new JsonArray();
+        if (onlinePlayers != null) {
+            for (JsonObject o : onlinePlayers) onlineArr.add(o);
+        }
+        body.add("onlinePlayers", onlineArr);
+
         JsonObject res = postJson("/v1/plugin/heartbeat", body);
         if (res != null && res.has("ok") && res.get("ok").getAsBoolean()) {
             this.linked = true;
             updateGroupMetadata(res);
         }
         return res;
+    }
+
+    public void pushPresence(String action, String uuid, String username) {
+        try {
+            JsonObject body = new JsonObject();
+            body.addProperty("action", action);
+            body.addProperty("uuid", uuid);
+            body.addProperty("username", username);
+            postJson("/v1/plugin/presence", body);
+        } catch (Exception ignored) {
+        }
+    }
+
+    public JsonObject checkOnlineInPanel(String targetType, String username, String uuid) {
+        try {
+            String qs = "type=" + encode(targetType) + "&username=" + encode(username) + "&uuid=" + encode(uuid);
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(baseUrl() + "/v1/plugin/is-online?" + qs))
+                    .timeout(Duration.ofSeconds(2))
+                    .header("X-Shield-Secret", config.secret)
+                    .GET()
+                    .build();
+            HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+            if (res.statusCode() == 200) {
+                return JsonParser.parseString(res.body()).getAsJsonObject();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     public void whitelist(String ip, String uuid, String username, String state) {

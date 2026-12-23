@@ -163,7 +163,7 @@ public class BackendProxyHandler {
         if (matched == null) {
             if (config.verifyFailClosed) {
                 event.setResult(ResultedEvent.ComponentResult.denied(
-                        ProxyShieldPlugin.brandedKick("Access denied! Please join via the main proxy first.")
+                        ProxyShieldPlugin.brandedKick("nice try lol now go and join with main proxy")
                 ));
                 logger.warn("[Shield] BLOCKED direct/unverified join: user={} uuid={} ip={}", username, uuid, ip);
                 async.submit(() -> panel.pushLog(
@@ -175,7 +175,7 @@ public class BackendProxyHandler {
             return;
         }
 
-        // Layer 2b: Clean up any stale ghost session on THIS backendproxy for a legitimately verified player
+        // Clean up any stale ghost session on THIS backendproxy for a legitimately verified player
         // so Velocity does not kick them with "You are already connected to this proxy!"
         server.getPlayer(username).ifPresent(ghost -> {
             if (ghost != player) {
@@ -184,11 +184,8 @@ public class BackendProxyHandler {
             }
         });
 
-        // Layer 3: Request single-use transfer cookie (blocks same-IP / CGNAT OP spoofing on Java 1.20.5+)
-        try {
-            player.requestCookie(MainProxyHandler.TRANSFER_COOKIE_KEY);
-        } catch (Throwable ignored) {
-        }
+        // Notify Web Panel immediately so mainproxy knows this player is live on backendproxy
+        async.submit(() -> panel.pushPresence("join", uuid, username));
 
         matched.state = "ACTIVE";
         matched.source = "backendproxy";
@@ -220,7 +217,7 @@ public class BackendProxyHandler {
         if (raw == null || raw.length == 0) {
             // Player arrived without the one-time transfer cookie (e.g. same-IP OP spoof or direct Reconnect)
             if (config.verifyFailClosed) {
-                player.disconnect(ProxyShieldPlugin.brandedKick("Missing transfer token! Please join via the main proxy."));
+                player.disconnect(ProxyShieldPlugin.brandedKick("nice try lol now go and join with main proxy"));
                 logger.warn("[Shield] COOKIE_MISSING: user={} uuid={} ip={}", username, uuid, ip);
                 async.submit(() -> panel.pushLog(
                         "ERROR",
@@ -254,7 +251,7 @@ public class BackendProxyHandler {
         }
 
         if (!valid && config.verifyFailClosed) {
-            player.disconnect(ProxyShieldPlugin.brandedKick("Invalid or expired transfer token!"));
+            player.disconnect(ProxyShieldPlugin.brandedKick("nice try lol now go and join with main proxy"));
             logger.warn("[Shield] COOKIE_INVALID: user={} uuid={} ip={}", username, uuid, ip);
             async.submit(() -> panel.pushLog(
                     "ERROR",
@@ -270,6 +267,7 @@ public class BackendProxyHandler {
         String uuid = player.getUniqueId().toString().toLowerCase();
         String ip = MainProxyHandler.extractIp(player);
         onlineHere.remove(uuid);
+        async.submit(() -> panel.pushPresence("leave", uuid, player.getUsername()));
 
         PlayerEntry matched = whitelist.get(uuid);
         if (matched == null && ip != null) {

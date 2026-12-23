@@ -68,23 +68,34 @@ public class MainProxyHandler {
         String uuid = player.getUniqueId().toString().toLowerCase();
         String username = player.getUsername();
 
-        // Block joining mainproxy if the player is currently connected to any backendproxy
+        // Block joining mainproxy if the player is currently connected to any backendproxy.
+        // 1) Check direct peer port first
         for (PanelClient.PeerInfo peer : panel.getPeersByType("backendproxy")) {
             Boolean onlineOnBackend = panel.callPeerHasPlayer(peer, uuid, username, true);
             if (Boolean.TRUE.equals(onlineOnBackend)) {
-                event.setResult(ResultedEvent.ComponentResult.denied(
-                        ProxyShieldPlugin.brandedKick("You are already online!")
-                ));
-                logger.warn("[Shield] BLOCKED mainproxy join: {} ({}) is already online on {}", username, uuid, peer.name);
-                String ip = extractIp(player);
-                async.submit(() -> panel.pushLog(
-                        "WARN",
-                        "CROSS_PROXY_DENY",
-                        "Blocked mainproxy join: USER=" + username + " UID=" + uuid + " IP=" + ip + " (already online on " + peer.name + ")"
-                ));
+                denyAlreadyOnline(event, player, username, uuid, peer.name);
                 return;
             }
         }
+        // 2) Fallback: check Web Panel live presence (works even if direct peer port is blocked!)
+        JsonObject panelOnline = panel.checkOnlineInPanel("backendproxy", username, uuid);
+        if (panelOnline != null && panelOnline.has("online") && panelOnline.get("online").getAsBoolean()) {
+            String pName = panelOnline.has("proxyName") ? panelOnline.get("proxyName").getAsString() : "backendproxy";
+            denyAlreadyOnline(event, player, username, uuid, pName);
+        }
+    }
+
+    private void denyAlreadyOnline(LoginEvent event, Player player, String username, String uuid, String proxyName) {
+        event.setResult(ResultedEvent.ComponentResult.denied(
+                ProxyShieldPlugin.brandedKick("You are already online!")
+        ));
+        logger.warn("[Shield] BLOCKED mainproxy join: {} ({}) is already online on {}", username, uuid, proxyName);
+        String ip = extractIp(player);
+        async.submit(() -> panel.pushLog(
+                "WARN",
+                "CROSS_PROXY_DENY",
+                "Blocked mainproxy join: USER=" + username + " UID=" + uuid + " IP=" + ip + " (already online on " + proxyName + ")"
+        ));
     }
 
     @Subscribe
@@ -225,11 +236,6 @@ public class MainProxyHandler {
                 panel.registerTransferToken(token, finalEntry.ip, finalEntry.uuid, finalEntry.username, ttlSeconds);
                 // 2) Push token + whitelist directly to backendproxy peer(s)
                 pushAllowToBackends(finalEntry, true, token);
-                // 3) Store single-use cookie in the player's client (1.20.5+ Java; safe try/catch for others)
-                try {
-                    player.storeCookie(TRANSFER_COOKIE_KEY, token.getBytes(StandardCharsets.UTF_8));
-                } catch (Throwable ignored) {
-                }
 
                 player.sendMessage(Component.text("Transferring to " + targetCmd.command + "...", NamedTextColor.GREEN));
                 try {

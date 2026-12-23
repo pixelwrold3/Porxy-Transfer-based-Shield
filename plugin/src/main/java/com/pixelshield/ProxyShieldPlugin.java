@@ -143,7 +143,14 @@ public class ProxyShieldPlugin {
                 Collection<PlayerEntry> active = mainHandler != null
                         ? mainHandler.getActiveEntries()
                         : (backendHandler != null ? backendHandler.getActiveEntries() : Collections.emptyList());
-                panelClient.heartbeat(server.getPlayerCount(), active);
+                java.util.List<JsonObject> liveOnline = new java.util.ArrayList<>();
+                for (com.velocitypowered.api.proxy.Player p : server.getAllPlayers()) {
+                    JsonObject o = new JsonObject();
+                    o.addProperty("uuid", p.getUniqueId().toString().toLowerCase());
+                    o.addProperty("username", p.getUsername());
+                    liveOnline.add(o);
+                }
+                panelClient.heartbeat(server.getPlayerCount(), active, liveOnline);
             } catch (Exception e) {
                 panelClient.linked = false;
                 logger.warn("[ProxyShield] Heartbeat to web panel failed: {}", e.getMessage());

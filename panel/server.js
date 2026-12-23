@@ -491,15 +491,34 @@ pluginApp.post('/v1/plugin/link', requirePluginAuth, async (req, res) => {
   });
 });
 
+// Live connected players per proxy (for instant cross-proxy online check — never blocked by peer firewall)
+const liveOnlineByProxy = new Map(); // proxyId -> Set<lowercase username or uuid>
+
+function updateLiveOnline(proxyId, playersList) {
+  const set = new Set();
+  if (Array.isArray(playersList)) {
+    for (const p of playersList) {
+      if (!p) continue;
+      if (p.username) set.add(`u:${String(p.username).trim().toLowerCase()}`);
+      if (p.uuid) set.add(`id:${String(p.uuid).trim().toLowerCase()}`);
+    }
+  }
+  liveOnlineByProxy.set(proxyId, set);
+}
+
 // Heartbeat from Velocity plugin (returns fresh peer list + keeps status green)
 pluginApp.post('/v1/plugin/heartbeat', requirePluginAuth, async (req, res) => {
   const proxy = req.proxy;
-  const { playerCount, activePlayers } = req.body || {};
+  const { playerCount, activePlayers, onlinePlayers } = req.body || {};
 
   store.setProxyOnline(proxy.id, {
     remoteIp: req.remoteIp,
     playerCount: typeof playerCount === 'number' ? playerCount : 0,
   });
+
+  if (Array.isArray(onlinePlayers)) {
+    updateLiveOnline(proxy.id, onlinePlayers);
+  }
 
   // Refresh kernel timeouts for active IPs so agent/nftables timeout never drops online players
   if (Array.isArray(activePlayers)) {
@@ -753,9 +772,50 @@ pluginApp.post('/v1/plugin/log', requirePluginAuth, (req, res) => {
   return res.json({ ok: true });
 });
 
+// Instant online/offline presence notifications from proxies
+pluginApp.post('/v1/plugin/presence', requirePluginAuth, (req, res) => {
+  const proxy = req.proxy;
+  const { action, uuid, username } = req.body || {};
+  if (!liveOnlineByProxy.has(proxy.id)) liveOnlineByProxy.set(proxy.id, new Set());
+  const set = liveOnlineByProxy.get(proxy.id);
+  const uKey = username ? `u:${String(username).trim().toLowerCase()}` : null;
+  const idKey = uuid ? `id:${String(uuid).trim().toLowerCase()}` : null;
+
+  if (action === 'join') {
+    if (uKey) set.add(uKey);
+    if (idKey) set.add(idKey);
+  } else if (action === 'leave') {
+    if (uKey) set.delete(uKey);
+    if (idKey) set.delete(idKey);
+  }
+  return res.json({ ok: true });
+});
+
+// Cross-proxy live online check (used by mainproxy when direct peer port is unreachable)
+pluginApp.get('/v1/plugin/is-online', requirePluginAuth, (req, res) => {
+  const proxy = req.proxy;
+  const targetType = String(req.query.type || 'backendproxy').trim().toLowerCase();
+  const username = String(req.query.username || '').trim().toLowerCase();
+  const uuid = String(req.query.uuid || '').trim().toLowerCase();
+  const uKey = username ? `u:${username}` : null;
+  const idKey = uuid ? `id:${uuid}` : null;
+
+  const peers = store.listProxiesByGroup(proxy.groupId).filter((p) => p.id !== proxy.id && p.type === targetType);
+  for (const peer of peers) {
+    if (!peer.status?.online) continue;
+    const set = liveOnlineByProxy.get(peer.id);
+    if (!set) continue;
+    if ((uKey && set.has(uKey)) || (idKey && set.has(idKey))) {
+      return res.json({ ok: true, online: true, proxyName: peer.name });
+    }
+  }
+  return res.json({ ok: true, online: false });
+});
+
 // Clean disconnect notice
 pluginApp.post('/v1/plugin/disconnect', requirePluginAuth, (req, res) => {
   const proxy = req.proxy;
+  liveOnlineByProxy.delete(proxy.id);
   const { wasOnline } = store.setProxyOffline(proxy.id);
   if (wasOnline) {
     logAndBroadcast(proxy.groupId, 'WARN', 'OFFLINE', `Proxy "${proxy.name}" (${proxy.type}) disconnected cleanly`);
