@@ -492,18 +492,57 @@ pluginApp.post('/v1/plugin/link', requirePluginAuth, async (req, res) => {
 });
 
 // Live connected players per proxy (for instant cross-proxy online check — never blocked by peer firewall)
-const liveOnlineByProxy = new Map(); // proxyId -> Set<lowercase username or uuid>
+// Map<proxyId, Map<playerKey, lastJoinMs>> so a heartbeat during LoginEvent never wipes a just-joined player!
+const liveOnlineByProxy = new Map();
+const RECENT_JOIN_PROTECT_MS = 25000;
+
+function ensureOnlineMap(proxyId) {
+  if (!liveOnlineByProxy.has(proxyId)) liveOnlineByProxy.set(proxyId, new Map());
+  return liveOnlineByProxy.get(proxyId);
+}
 
 function updateLiveOnline(proxyId, playersList) {
-  const set = new Set();
+  const prev = ensureOnlineMap(proxyId);
+  const next = new Map();
+  const now = Date.now();
+  const inHeartbeat = new Set();
+
   if (Array.isArray(playersList)) {
     for (const p of playersList) {
       if (!p) continue;
-      if (p.username) set.add(`u:${String(p.username).trim().toLowerCase()}`);
-      if (p.uuid) set.add(`id:${String(p.uuid).trim().toLowerCase()}`);
+      if (p.username) {
+        const k = `u:${String(p.username).trim().toLowerCase()}`;
+        next.set(k, now);
+        inHeartbeat.add(k);
+      }
+      if (p.uuid) {
+        const k = `id:${String(p.uuid).trim().toLowerCase()}`;
+        next.set(k, now);
+        inHeartbeat.add(k);
+      }
     }
   }
-  liveOnlineByProxy.set(proxyId, set);
+
+  // Keep very recent presence=join entries that may still be in LoginEvent/Configuration phase
+  for (const [key, ts] of prev.entries()) {
+    if (!inHeartbeat.has(key) && now - ts < RECENT_JOIN_PROTECT_MS) {
+      next.set(key, ts);
+    }
+  }
+  liveOnlineByProxy.set(proxyId, next);
+}
+
+function hasRecentTransferToken(groupId, username, uuid) {
+  const now = Date.now();
+  const uLower = String(username || '').trim().toLowerCase();
+  const idLower = String(uuid || '').trim().toLowerCase();
+  for (const info of transferTokens.values()) {
+    if (now >= info.expiresAt || info.groupId !== groupId) continue;
+    const uMatch = uLower && info.username && info.username.toLowerCase() === uLower;
+    const idMatch = idLower && info.uuid === idLower;
+    if (uMatch || idMatch) return true;
+  }
+  return false;
 }
 
 // Heartbeat from Velocity plugin (returns fresh peer list + keeps status green)
@@ -776,22 +815,22 @@ pluginApp.post('/v1/plugin/log', requirePluginAuth, (req, res) => {
 pluginApp.post('/v1/plugin/presence', requirePluginAuth, (req, res) => {
   const proxy = req.proxy;
   const { action, uuid, username } = req.body || {};
-  if (!liveOnlineByProxy.has(proxy.id)) liveOnlineByProxy.set(proxy.id, new Set());
-  const set = liveOnlineByProxy.get(proxy.id);
+  const map = ensureOnlineMap(proxy.id);
+  const now = Date.now();
   const uKey = username ? `u:${String(username).trim().toLowerCase()}` : null;
   const idKey = uuid ? `id:${String(uuid).trim().toLowerCase()}` : null;
 
   if (action === 'join') {
-    if (uKey) set.add(uKey);
-    if (idKey) set.add(idKey);
+    if (uKey) map.set(uKey, now);
+    if (idKey) map.set(idKey, now);
   } else if (action === 'leave') {
-    if (uKey) set.delete(uKey);
-    if (idKey) set.delete(idKey);
+    if (uKey) map.delete(uKey);
+    if (idKey) map.delete(idKey);
   }
   return res.json({ ok: true });
 });
 
-// Cross-proxy live online check (used by mainproxy when direct peer port is unreachable)
+// Cross-proxy live online check (used by both mainproxy and backendproxy)
 pluginApp.get('/v1/plugin/is-online', requirePluginAuth, (req, res) => {
   const proxy = req.proxy;
   const targetType = String(req.query.type || 'backendproxy').trim().toLowerCase();
@@ -800,16 +839,17 @@ pluginApp.get('/v1/plugin/is-online', requirePluginAuth, (req, res) => {
   const uKey = username ? `u:${username}` : null;
   const idKey = uuid ? `id:${uuid}` : null;
 
+  const transferPending = hasRecentTransferToken(proxy.groupId, username, uuid);
   const peers = store.listProxiesByGroup(proxy.groupId).filter((p) => p.id !== proxy.id && p.type === targetType);
   for (const peer of peers) {
     if (!peer.status?.online) continue;
-    const set = liveOnlineByProxy.get(peer.id);
-    if (!set) continue;
-    if ((uKey && set.has(uKey)) || (idKey && set.has(idKey))) {
-      return res.json({ ok: true, online: true, proxyName: peer.name });
+    const map = liveOnlineByProxy.get(peer.id);
+    if (!map) continue;
+    if ((uKey && map.has(uKey)) || (idKey && map.has(idKey))) {
+      return res.json({ ok: true, online: true, transferPending, proxyName: peer.name });
     }
   }
-  return res.json({ ok: true, online: false });
+  return res.json({ ok: true, online: false, transferPending });
 });
 
 // Clean disconnect notice
@@ -835,6 +875,7 @@ setInterval(() => {
   for (const proxy of store.getAllProxies()) {
     const status = store.getProxyStatus(proxy.id);
     if (status.online && status.lastSeen && now - status.lastSeen > timeoutMs) {
+      liveOnlineByProxy.delete(proxy.id);
       store.setProxyOffline(proxy.id);
       logAndBroadcast(
         proxy.groupId,

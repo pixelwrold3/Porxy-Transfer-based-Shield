@@ -3,6 +3,7 @@ package com.pixelshield.net;
 import com.google.gson.*;
 import com.pixelshield.config.ConfigManager;
 import com.pixelshield.model.PlayerEntry;
+import org.slf4j.Logger;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -26,9 +27,10 @@ public class PanelClient {
     }
 
     private final ConfigManager config;
+    private final Logger logger;
     private final Gson gson = new Gson();
     private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(5))
+            .connectTimeout(Duration.ofSeconds(4))
             .build();
 
     public volatile boolean linked = false;
@@ -39,8 +41,9 @@ public class PanelClient {
     public volatile String firewallDriver = "unknown";
     public final List<PeerInfo> peers = new CopyOnWriteArrayList<>();
 
-    public PanelClient(ConfigManager config) {
+    public PanelClient(ConfigManager config, Logger logger) {
         this.config = config;
+        this.logger = logger;
     }
 
     private String baseUrl() {
@@ -102,7 +105,8 @@ public class PanelClient {
             body.addProperty("uuid", uuid);
             body.addProperty("username", username);
             postJson("/v1/plugin/presence", body);
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            logger.warn("[ProxyShield] pushPresence({}) failed for {}: {}", action, username, e.getMessage());
         }
     }
 
@@ -111,7 +115,7 @@ public class PanelClient {
             String qs = "type=" + encode(targetType) + "&username=" + encode(username) + "&uuid=" + encode(uuid);
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(baseUrl() + "/v1/plugin/is-online?" + qs))
-                    .timeout(Duration.ofSeconds(2))
+                    .timeout(Duration.ofSeconds(3))
                     .header("X-Shield-Secret", config.secret)
                     .GET()
                     .build();
@@ -119,7 +123,9 @@ public class PanelClient {
             if (res.statusCode() == 200) {
                 return JsonParser.parseString(res.body()).getAsJsonObject();
             }
-        } catch (Exception ignored) {
+            logger.warn("[ProxyShield] /v1/plugin/is-online returned HTTP {} (make sure Web Panel is updated & restarted!)", res.statusCode());
+        } catch (Exception e) {
+            logger.warn("[ProxyShield] /v1/plugin/is-online failed: {}", e.getMessage());
         }
         return null;
     }

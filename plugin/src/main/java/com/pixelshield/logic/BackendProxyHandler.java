@@ -9,6 +9,7 @@ import com.velocitypowered.api.event.ResultedEvent;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.connection.LoginEvent;
+import com.velocitypowered.api.event.connection.PostLoginEvent;
 import com.velocitypowered.api.event.player.CookieReceiveEvent;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
@@ -189,19 +190,23 @@ public class BackendProxyHandler {
         Long transferExp = pendingTransfers.remove(matched.uuid);
         boolean hasFreshTransfer = transferExp != null && nowMs < transferExp;
         if (!hasFreshTransfer) {
-            // Check Web Panel live presence for mainproxy
+            // 1) Check Web Panel live presence (also checks transferPending from /v1/plugin/transfer-token!)
             JsonObject mainOnline = panel.checkOnlineInPanel("mainproxy", username, uuid);
-            if (mainOnline != null && mainOnline.has("online") && mainOnline.get("online").getAsBoolean()) {
-                event.setResult(ResultedEvent.ComponentResult.denied(
-                        ProxyShieldPlugin.brandedKick("You are already online!")
-                ));
-                logger.warn("[Shield] BLOCKED duplicate backendproxy join: {} ({}) is still online on mainproxy", username, uuid);
-                async.submit(() -> panel.pushLog(
-                        "WARN",
-                        "CROSS_PROXY_DENY",
-                        "Blocked backendproxy join: USER=" + username + " UID=" + uuid + " IP=" + ip + " (already online on mainproxy)"
-                ));
+            boolean panelSaysTransfer = mainOnline != null && mainOnline.has("transferPending") && mainOnline.get("transferPending").getAsBoolean();
+            boolean panelSaysOnline = mainOnline != null && mainOnline.has("online") && mainOnline.get("online").getAsBoolean();
+            if (!panelSaysTransfer && panelSaysOnline) {
+                denyDuplicateBackend(event, username, uuid, ip, "mainproxy");
                 return;
+            }
+            // 2) Fallback: if Web Panel was unreachable, check direct mainproxy peer port(s)
+            if (mainOnline == null) {
+                for (PanelClient.PeerInfo mainPeer : panel.getPeersByType("mainproxy")) {
+                    Boolean onMain = panel.callPeerHasPlayer(mainPeer, uuid, username, true);
+                    if (Boolean.TRUE.equals(onMain)) {
+                        denyDuplicateBackend(event, username, uuid, ip, mainPeer.name);
+                        return;
+                    }
+                }
             }
         }
 
@@ -214,8 +219,8 @@ public class BackendProxyHandler {
             }
         });
 
-        // Notify Web Panel immediately so mainproxy knows this player is live on backendproxy
-        async.submit(() -> panel.pushPresence("join", uuid, username));
+        // Notify Web Panel immediately (sync on local 127.0.0.1!) so mainproxy blocks duplicate join instantly
+        panel.pushPresence("join", uuid, username);
 
         matched.state = "ACTIVE";
         matched.source = "backendproxy";
@@ -228,6 +233,27 @@ public class BackendProxyHandler {
         if (config.debug) {
             logger.info("[Shield] Verified backendproxy login: {} ({}) from {}", username, uuid, ip);
         }
+    }
+
+    private void denyDuplicateBackend(LoginEvent event, String username, String uuid, String ip, String mainName) {
+        event.setResult(ResultedEvent.ComponentResult.denied(
+                ProxyShieldPlugin.brandedKick("You are already online!")
+        ));
+        logger.warn("[Shield] BLOCKED duplicate backendproxy join: {} ({}) is still online on {}", username, uuid, mainName);
+        async.submit(() -> panel.pushLog(
+                "WARN",
+                "CROSS_PROXY_DENY",
+                "Blocked backendproxy join: USER=" + username + " UID=" + uuid + " IP=" + ip + " (already online on " + mainName + ")"
+        ));
+    }
+
+    @Subscribe
+    public void onPostLogin(PostLoginEvent event) {
+        if (!config.hasConfiguredSecret()) return;
+        Player player = event.getPlayer();
+        String uuid = player.getUniqueId().toString().toLowerCase();
+        String username = player.getUsername();
+        async.submit(() -> panel.pushPresence("join", uuid, username));
     }
 
     @Subscribe
@@ -297,7 +323,10 @@ public class BackendProxyHandler {
         String uuid = player.getUniqueId().toString().toLowerCase();
         String ip = MainProxyHandler.extractIp(player);
         onlineHere.remove(uuid);
-        async.submit(() -> panel.pushPresence("leave", uuid, player.getUsername()));
+        // Only clear live presence if this player isn't still connected on this proxy
+        if (server.getPlayer(player.getUniqueId()).isEmpty() && server.getPlayer(player.getUsername()).isEmpty()) {
+            async.submit(() -> panel.pushPresence("leave", uuid, player.getUsername()));
+        }
 
         PlayerEntry matched = whitelist.get(uuid);
         if (matched == null && ip != null) {

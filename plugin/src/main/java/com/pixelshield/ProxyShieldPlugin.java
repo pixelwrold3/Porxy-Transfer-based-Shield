@@ -72,7 +72,7 @@ public class ProxyShieldPlugin {
             return;
         }
 
-        panelClient = new PanelClient(config);
+        panelClient = new PanelClient(config, logger);
         peerServer = new PeerServer(config, panelClient);
 
         if (config.isMainProxy()) {

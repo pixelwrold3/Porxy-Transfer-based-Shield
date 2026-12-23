@@ -10,6 +10,7 @@ import com.velocitypowered.api.event.ResultedEvent;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.connection.LoginEvent;
+import com.velocitypowered.api.event.connection.PostLoginEvent;
 import com.velocitypowered.api.event.player.ServerConnectedEvent;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
@@ -69,26 +70,34 @@ public class MainProxyHandler {
         String username = player.getUsername();
 
         // Block joining mainproxy if the player is currently connected to any backendproxy.
-        // 1) Check direct peer port first
-        for (PanelClient.PeerInfo peer : panel.getPeersByType("backendproxy")) {
-            Boolean onlineOnBackend = panel.callPeerHasPlayer(peer, uuid, username, true);
-            if (Boolean.TRUE.equals(onlineOnBackend)) {
-                denyAlreadyOnline(event, player, username, uuid, peer.name);
-                return;
-            }
-        }
-        // 2) Fallback: check Web Panel live presence (works even if direct peer port is blocked!)
+        // 1) Check Web Panel live presence FIRST (single fast call; never blocked by peer firewall!).
         JsonObject panelOnline = panel.checkOnlineInPanel("backendproxy", username, uuid);
         if (panelOnline != null && panelOnline.has("online") && panelOnline.get("online").getAsBoolean()) {
             String pName = panelOnline.has("proxyName") ? panelOnline.get("proxyName").getAsString() : "backendproxy";
             denyAlreadyOnline(event, player, username, uuid, pName);
             return;
         }
-        if (panelOnline == null && config.debug) {
-            logger.warn("[Shield] Web Panel /v1/plugin/is-online returned null (check if panel is updated & restarted)");
+        // 2) Fallback: if Web Panel was unreachable, check direct backendproxy peer port(s)
+        if (panelOnline == null) {
+            for (PanelClient.PeerInfo peer : panel.getPeersByType("backendproxy")) {
+                Boolean onlineOnBackend = panel.callPeerHasPlayer(peer, uuid, username, true);
+                if (Boolean.TRUE.equals(onlineOnBackend)) {
+                    denyAlreadyOnline(event, player, username, uuid, peer.name);
+                    return;
+                }
+            }
         }
 
-        // Report live presence on mainproxy immediately so backendproxy blocks duplicate direct joins
+        // Report live presence on mainproxy immediately (sync to avoid race with 2nd window!)
+        panel.pushPresence("join", uuid, username);
+    }
+
+    @Subscribe
+    public void onPostLogin(PostLoginEvent event) {
+        if (!config.hasConfiguredSecret()) return;
+        Player player = event.getPlayer();
+        String uuid = player.getUniqueId().toString().toLowerCase();
+        String username = player.getUsername();
         async.submit(() -> panel.pushPresence("join", uuid, username));
     }
 
@@ -136,7 +145,10 @@ public class MainProxyHandler {
     public void onDisconnect(DisconnectEvent event) {
         Player player = event.getPlayer();
         String uuid = player.getUniqueId().toString().toLowerCase();
-        async.submit(() -> panel.pushPresence("leave", uuid, player.getUsername()));
+        // Only clear presence if the player is no longer connected on this proxy
+        if (server.getPlayer(player.getUniqueId()).isEmpty() && server.getPlayer(player.getUsername()).isEmpty()) {
+            async.submit(() -> panel.pushPresence("leave", uuid, player.getUsername()));
+        }
         PlayerEntry entry = players.get(uuid);
         if (entry == null) return;
 
