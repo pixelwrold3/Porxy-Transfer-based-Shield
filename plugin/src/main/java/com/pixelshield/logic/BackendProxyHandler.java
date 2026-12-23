@@ -5,6 +5,7 @@ import com.pixelshield.ProxyShieldPlugin;
 import com.pixelshield.config.ConfigManager;
 import com.pixelshield.model.PlayerEntry;
 import com.pixelshield.net.PanelClient;
+import com.velocitypowered.api.event.PostOrder;
 import com.velocitypowered.api.event.ResultedEvent;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
@@ -143,7 +144,7 @@ public class BackendProxyHandler {
         return ok;
     }
 
-    @Subscribe
+    @Subscribe(order = PostOrder.LAST)
     public void onLogin(LoginEvent event) {
         Player player = event.getPlayer();
         String ip = MainProxyHandler.extractIp(player);
@@ -247,12 +248,15 @@ public class BackendProxyHandler {
         ));
     }
 
-    @Subscribe
+    @Subscribe(order = PostOrder.FIRST)
     public void onPostLogin(PostLoginEvent event) {
         if (!config.hasConfiguredSecret()) return;
         Player player = event.getPlayer();
         String uuid = player.getUniqueId().toString().toLowerCase();
         String username = player.getUsername();
+        String ip = MainProxyHandler.extractIp(player);
+        // Only register live presence once Velocity fully admits the player
+        onlineHere.put(uuid, ip != null ? ip : "");
         async.submit(() -> panel.pushPresence("join", uuid, username));
     }
 

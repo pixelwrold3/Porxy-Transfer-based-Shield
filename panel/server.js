@@ -821,11 +821,19 @@ pluginApp.post('/v1/plugin/presence', requirePluginAuth, (req, res) => {
   const idKey = uuid ? `id:${String(uuid).trim().toLowerCase()}` : null;
 
   if (action === 'join') {
+    const wasPresent = (uKey && map.has(uKey)) || (idKey && map.has(idKey));
     if (uKey) map.set(uKey, now);
     if (idKey) map.set(idKey, now);
+    if (!wasPresent) {
+      logAndBroadcast(proxy.groupId, 'INFO', 'PRESENCE', `JOIN ${username || uuid || '-'} on ${proxy.name} (${proxy.type})`);
+    }
   } else if (action === 'leave') {
+    const wasPresent = (uKey && map.has(uKey)) || (idKey && map.has(idKey));
     if (uKey) map.delete(uKey);
     if (idKey) map.delete(idKey);
+    if (wasPresent) {
+      logAndBroadcast(proxy.groupId, 'INFO', 'PRESENCE', `LEAVE ${username || uuid || '-'} from ${proxy.name} (${proxy.type})`);
+    }
   }
   return res.json({ ok: true });
 });
