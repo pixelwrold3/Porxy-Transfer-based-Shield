@@ -103,6 +103,24 @@ public class ProxyShieldPlugin {
                     if (backendHandler != null) return backendHandler.hasPlayer(uuid);
                     return false;
                 }
+
+                @Override
+                public boolean isPlayerOnline(String uuid, String username) {
+                    if (uuid != null && !uuid.isBlank()) {
+                        try {
+                            if (server.getPlayer(java.util.UUID.fromString(uuid)).isPresent()) {
+                                return true;
+                            }
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                    if (username != null && !username.isBlank()) {
+                        if (server.getPlayer(username).isPresent()) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
             });
             logger.info("[ProxyShield] Peer listener started on {}:{}", config.pluginBindHost, config.pluginPort);
         } catch (Exception e) {

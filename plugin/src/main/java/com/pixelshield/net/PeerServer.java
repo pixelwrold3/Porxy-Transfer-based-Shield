@@ -30,6 +30,9 @@ public class PeerServer {
         JsonObject onAllow(JsonObject body);
         JsonObject onRelease(JsonObject body);
         boolean hasPlayer(String uuid);
+        default boolean isPlayerOnline(String uuid, String username) {
+            return hasPlayer(uuid);
+        }
     }
 
     public PeerServer(ConfigManager config, PanelClient panelClient) {
@@ -74,8 +77,19 @@ public class PeerServer {
 
         server.createContext("/peer/has-player", ex -> {
             if (!checkAuth(ex)) return;
-            String uuid = queryParam(ex.getRequestURI().getQuery(), "uuid");
-            boolean present = uuid != null && handler.hasPlayer(uuid.toLowerCase());
+            String query = ex.getRequestURI().getQuery();
+            String uuid = queryParam(query, "uuid");
+            String username = queryParam(query, "username");
+            boolean strict = "true".equalsIgnoreCase(queryParam(query, "strict"));
+            boolean present;
+            if (strict) {
+                present = handler.isPlayerOnline(
+                        uuid != null ? uuid.toLowerCase() : "",
+                        username != null ? username : ""
+                );
+            } else {
+                present = uuid != null && handler.hasPlayer(uuid.toLowerCase());
+            }
             JsonObject out = new JsonObject();
             out.addProperty("ok", true);
             out.addProperty("present", present);

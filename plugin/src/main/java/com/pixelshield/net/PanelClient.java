@@ -189,12 +189,23 @@ public class PanelClient {
     }
 
     public Boolean callPeerHasPlayer(PeerInfo peer, String uuid) {
+        return callPeerHasPlayer(peer, uuid, null, false);
+    }
+
+    public Boolean callPeerHasPlayer(PeerInfo peer, String uuid, String username, boolean strict) {
         if (peer == null || peer.host == null || peer.host.isBlank() || peer.pluginPort <= 0) return null;
         try {
-            String url = "http://" + peer.host + ":" + peer.pluginPort + "/peer/has-player?uuid=" + uuid;
+            String qs = "uuid=" + encode(uuid);
+            if (username != null && !username.isBlank()) {
+                qs += "&username=" + encode(username);
+            }
+            if (strict) {
+                qs += "&strict=true";
+            }
+            String url = "http://" + peer.host + ":" + peer.pluginPort + "/peer/has-player?" + qs;
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(3))
+                    .timeout(Duration.ofMillis(1500))
                     .header("X-Group-Secret", groupSecret)
                     .GET()
                     .build();

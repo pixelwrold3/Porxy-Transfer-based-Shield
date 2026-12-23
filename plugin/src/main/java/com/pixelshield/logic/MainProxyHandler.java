@@ -5,8 +5,10 @@ import com.pixelshield.config.ConfigManager;
 import com.pixelshield.model.PlayerEntry;
 import com.pixelshield.net.PanelClient;
 import com.velocitypowered.api.command.SimpleCommand;
+import com.velocitypowered.api.event.ResultedEvent;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
+import com.velocitypowered.api.event.connection.LoginEvent;
 import com.velocitypowered.api.event.player.ServerConnectedEvent;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
@@ -56,6 +58,32 @@ public class MainProxyHandler {
         if (entry == null) return false;
         if ("ACTIVE".equals(entry.state)) return true;
         return entry.isInGrace(System.currentTimeMillis());
+    }
+
+    @Subscribe
+    public void onLogin(LoginEvent event) {
+        if (!config.hasConfiguredSecret()) return;
+        Player player = event.getPlayer();
+        String uuid = player.getUniqueId().toString().toLowerCase();
+        String username = player.getUsername();
+
+        // Block joining mainproxy if the player is currently connected to any backendproxy
+        for (PanelClient.PeerInfo peer : panel.getPeersByType("backendproxy")) {
+            Boolean onlineOnBackend = panel.callPeerHasPlayer(peer, uuid, username, true);
+            if (Boolean.TRUE.equals(onlineOnBackend)) {
+                event.setResult(ResultedEvent.ComponentResult.denied(
+                        Component.text("You are already connected to " + peer.name + "! Please leave it first.", NamedTextColor.RED)
+                ));
+                logger.warn("[Shield] BLOCKED mainproxy join: {} ({}) is already online on {}", username, uuid, peer.name);
+                String ip = extractIp(player);
+                async.submit(() -> panel.pushLog(
+                        "WARN",
+                        "CROSS_PROXY_DENY",
+                        "Blocked mainproxy join: USER=" + username + " UID=" + uuid + " IP=" + ip + " (already online on " + peer.name + ")"
+                ));
+                return;
+            }
+        }
     }
 
     @Subscribe
