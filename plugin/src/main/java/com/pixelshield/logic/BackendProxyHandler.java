@@ -1,6 +1,7 @@
 package com.pixelshield.logic;
 
 import com.google.gson.JsonObject;
+import com.pixelshield.ProxyShieldPlugin;
 import com.pixelshield.config.ConfigManager;
 import com.pixelshield.model.PlayerEntry;
 import com.pixelshield.net.PanelClient;
@@ -162,7 +163,7 @@ public class BackendProxyHandler {
         if (matched == null) {
             if (config.verifyFailClosed) {
                 event.setResult(ResultedEvent.ComponentResult.denied(
-                        Component.text("Access denied! Please join via the main proxy first.", NamedTextColor.RED)
+                        ProxyShieldPlugin.brandedKick("Access denied! Please join via the main proxy first.")
                 ));
                 logger.warn("[Shield] BLOCKED direct/unverified join: user={} uuid={} ip={}", username, uuid, ip);
                 async.submit(() -> panel.pushLog(
@@ -219,7 +220,7 @@ public class BackendProxyHandler {
         if (raw == null || raw.length == 0) {
             // Player arrived without the one-time transfer cookie (e.g. same-IP OP spoof or direct Reconnect)
             if (config.verifyFailClosed) {
-                player.disconnect(Component.text("Access denied! Missing transfer token — please join via the main proxy.", NamedTextColor.RED));
+                player.disconnect(ProxyShieldPlugin.brandedKick("Missing transfer token! Please join via the main proxy."));
                 logger.warn("[Shield] COOKIE_MISSING: user={} uuid={} ip={}", username, uuid, ip);
                 async.submit(() -> panel.pushLog(
                         "ERROR",
@@ -253,7 +254,7 @@ public class BackendProxyHandler {
         }
 
         if (!valid && config.verifyFailClosed) {
-            player.disconnect(Component.text("Access denied! Invalid or expired transfer token.", NamedTextColor.RED));
+            player.disconnect(ProxyShieldPlugin.brandedKick("Invalid or expired transfer token!"));
             logger.warn("[Shield] COOKIE_INVALID: user={} uuid={} ip={}", username, uuid, ip);
             async.submit(() -> panel.pushLog(
                     "ERROR",

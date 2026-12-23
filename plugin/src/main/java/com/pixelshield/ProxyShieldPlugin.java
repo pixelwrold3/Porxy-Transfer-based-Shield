@@ -16,6 +16,9 @@ import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.plugin.Plugin;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.ProxyServer;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
 import org.slf4j.Logger;
 
 import java.nio.file.Path;
@@ -184,6 +187,19 @@ public class ProxyShieldPlugin {
             cm.register(meta, mainHandler.createCommandFor(tc));
             logger.info("[ProxyShield] Registered transfer command /{} -> {}:{}", tc.command, tc.ip, tc.port);
         }
+    }
+
+    public static Component brandedKick(String message) {
+        return Component.empty()
+                .append(Component.text("Mantra AntiHack System", NamedTextColor.RED, TextDecoration.BOLD))
+                .append(Component.newline())
+                .append(Component.text("powered by AngaraXPixel", NamedTextColor.DARK_GRAY))
+                .append(Component.newline())
+                .append(Component.newline())
+                .append(Component.text("[", NamedTextColor.GRAY))
+                .append(Component.text("»", NamedTextColor.RED, TextDecoration.BOLD))
+                .append(Component.text("] ", NamedTextColor.GRAY))
+                .append(Component.text(message, NamedTextColor.WHITE));
     }
 
     @Subscribe

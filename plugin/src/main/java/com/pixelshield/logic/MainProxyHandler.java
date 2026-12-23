@@ -1,6 +1,7 @@
 package com.pixelshield.logic;
 
 import com.google.gson.JsonObject;
+import com.pixelshield.ProxyShieldPlugin;
 import com.pixelshield.config.ConfigManager;
 import com.pixelshield.model.PlayerEntry;
 import com.pixelshield.net.PanelClient;
@@ -72,7 +73,7 @@ public class MainProxyHandler {
             Boolean onlineOnBackend = panel.callPeerHasPlayer(peer, uuid, username, true);
             if (Boolean.TRUE.equals(onlineOnBackend)) {
                 event.setResult(ResultedEvent.ComponentResult.denied(
-                        Component.text("You are already connected to " + peer.name + "! Please leave it first.", NamedTextColor.RED)
+                        ProxyShieldPlugin.brandedKick("You are already online!")
                 ));
                 logger.warn("[Shield] BLOCKED mainproxy join: {} ({}) is already online on {}", username, uuid, peer.name);
                 String ip = extractIp(player);
