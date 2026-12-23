@@ -6,8 +6,10 @@ const config = require('./lib/config');
 const auth = require('./lib/auth');
 const store = require('./lib/store');
 const { FirewallManager, normalizeIp } = require('./lib/firewall');
+const { AttackProtectionEngine } = require('./lib/attack');
 
 const firewall = new FirewallManager();
+const attackEngine = new AttackProtectionEngine();
 
 // =========================================================================
 // WebSocket Broadcast Helper (Admin Panel Live Updates)
@@ -404,6 +406,70 @@ panelApp.post('/api/groups/:groupId/logs/clear', auth.requireAdmin, (req, res) =
   if (!group) return res.status(404).json({ error: 'Group not found' });
   logAndBroadcast(group.id, 'INFO', 'CONSOLE', 'Console marker added by admin');
   res.json({ ok: true });
+});
+
+// =========================================================================
+// ATTACK PROTECTION API (Dedicated section — strictly scoped to user ports)
+// =========================================================================
+panelApp.get('/api/attack/overview', auth.requireAdmin, (req, res) => {
+  const range = String(req.query.range || '12h');
+  res.json(attackEngine.getOverview(range));
+});
+
+panelApp.get('/api/attack/metrics', auth.requireAdmin, (req, res) => {
+  const range = String(req.query.range || '12h');
+  res.json(attackEngine.getMetricsForRange(range));
+});
+
+panelApp.post('/api/attack/rules', auth.requireAdmin, async (req, res) => {
+  try {
+    const rule = await attackEngine.addRule(req.body || {});
+    broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+    res.status(201).json({ rule });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+panelApp.put('/api/attack/rules/:ruleId', auth.requireAdmin, async (req, res) => {
+  try {
+    const rule = await attackEngine.updateRule(req.params.ruleId, req.body || {});
+    if (!rule) return res.status(404).json({ error: 'Rule not found' });
+    broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+    res.json({ rule });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+panelApp.delete('/api/attack/rules/:ruleId', auth.requireAdmin, async (req, res) => {
+  const removed = await attackEngine.deleteRule(req.params.ruleId);
+  if (!removed) return res.status(404).json({ error: 'Rule not found' });
+  broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+  res.json({ ok: true });
+});
+
+panelApp.post('/api/attack/block', auth.requireAdmin, async (req, res) => {
+  try {
+    const entry = await attackEngine.manualBlockIp(req.body || {});
+    broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+    res.status(201).json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+panelApp.delete('/api/attack/blocked/:blockId', auth.requireAdmin, async (req, res) => {
+  const removed = await attackEngine.unblockIp(req.params.blockId);
+  if (!removed) return res.status(404).json({ error: 'Blocked IP not found' });
+  broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+  res.json({ ok: true });
+});
+
+panelApp.post('/api/attack/blocked/clear-expired', auth.requireAdmin, async (_req, res) => {
+  const result = await attackEngine.clearInactiveBlocks();
+  broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+  res.json({ ok: true, ...result });
 });
 
 // Fallback SPA
@@ -901,6 +967,10 @@ setInterval(() => {
 // =========================================================================
 async function start() {
   const driver = await firewall.init();
+  const atkDriver = await attackEngine.init({
+    onUpdate: (summary) => broadcast('attack_tick', { ...summary, blockedIps: attackEngine.state.blockedIps.slice(0, 300) }),
+    onEvent: (entry) => broadcast('attack_event', entry),
+  });
   // Sync existing backendproxy firewall rules on boot
   for (const proxy of store.getAllProxies()) {
     if (proxy.type === 'backendproxy') {
@@ -918,6 +988,7 @@ async function start() {
     console.log(`  Web UI Port    : http://${config.panelHost}:${config.panelPort}`);
     console.log(`  Plugin API Port: http://${config.pluginHost}:${config.pluginPort}`);
     console.log(`  Firewall Driver: ${driver}`);
+    console.log(`  Attack Shield  : ${atkDriver}`);
     if (driver === 'mock' && process.platform === 'linux') {
       console.log('  [WARNING] Running in MOCK mode! Ports are NOT blocked.');
       console.log('  [WARNING] Run with sudo/root and install nftables or ipset.');

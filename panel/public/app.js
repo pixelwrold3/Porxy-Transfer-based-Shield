@@ -6,6 +6,10 @@ const state = {
   meta: { pluginPort: 4000, firewallDriver: 'auto' },
   ws: null,
   currentSecretObj: null,
+  activeSection: 'groups', // 'groups' | 'attack'
+  attackRange: '12h',
+  attackData: { driver: 'mock', live: {}, rules: [], blockedIps: [], metrics: { points: [], rangePeakDrop: 0 }, events: [] },
+  chartMeta: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -134,6 +138,26 @@ function connectWs() {
         if (state.activeGroupId === msg.data.groupId) {
           appendConsoleLine(msg.data.entry);
         }
+      } else if (msg.event === 'attack_tick') {
+        state.attackData.driver = msg.data.driver || state.attackData.driver;
+        state.attackData.live = msg.data.live || {};
+        if (Array.isArray(msg.data.blockedIps)) state.attackData.blockedIps = msg.data.blockedIps;
+        updateAttackBannerBadge();
+        if (state.activeSection === 'attack') {
+          renderAttackLiveStats();
+          renderAttackBlocked();
+          // Append live point smoothly to 12h/1d chart
+          if (state.attackRange === '12h' || state.attackRange === '1d') {
+            refreshAttackMetrics(false);
+          }
+        }
+      } else if (msg.event === 'attack_snapshot') {
+        state.attackData = { ...state.attackData, ...msg.data };
+        updateAttackBannerBadge();
+        if (state.activeSection === 'attack') renderAttackAll();
+      } else if (msg.event === 'attack_event') {
+        state.attackData.events = [...(state.attackData.events || []), msg.data].slice(-150);
+        if (state.activeSection === 'attack') appendAttackConsoleLine(msg.data);
       }
     } catch {
       // ignore malformed
@@ -539,5 +563,418 @@ $('form-edit-proxy').addEventListener('submit', async (e) => {
   closeModal('modal-edit-proxy');
   await selectGroup(state.activeGroupId);
 });
+
+// =========================================================================
+// ATTACK PROTECTION SECTION (Separate View)
+// =========================================================================
+function switchSection(section) {
+  state.activeSection = section;
+  const isAttack = section === 'attack';
+  $('nav-groups').classList.toggle('active', !isAttack);
+  $('nav-attack').classList.toggle('active', isAttack);
+  $('sidebar-groups-section').classList.toggle('hidden', isAttack);
+
+  if (isAttack) {
+    $('empty-state').classList.add('hidden');
+    $('group-view').classList.add('hidden');
+    $('attack-view').classList.remove('hidden');
+    loadAttackOverview();
+  } else {
+    $('attack-view').classList.add('hidden');
+    if (state.activeGroupId) {
+      $('group-view').classList.remove('hidden');
+    } else {
+      $('empty-state').classList.remove('hidden');
+    }
+  }
+}
+
+$('nav-groups').addEventListener('click', () => switchSection('groups'));
+$('nav-attack').addEventListener('click', () => switchSection('attack'));
+
+async function loadAttackOverview() {
+  const data = await api(`/api/attack/overview?range=${encodeURIComponent(state.attackRange)}`);
+  state.attackData = data;
+  updateAttackBannerBadge();
+  renderAttackAll();
+}
+
+let lastMetricsFetch = 0;
+async function refreshAttackMetrics(force = true) {
+  const now = Date.now();
+  if (!force && now - lastMetricsFetch < 8000) return;
+  lastMetricsFetch = now;
+  try {
+    const m = await api(`/api/attack/metrics?range=${encodeURIComponent(state.attackRange)}`);
+    state.attackData.metrics = m;
+    renderAttackChart();
+    $('atk-stat-peak-drop').textContent = formatNum(m.rangePeakDrop || 0);
+  } catch {
+    // ignore
+  }
+}
+
+function formatNum(n) {
+  const num = Number(n || 0);
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 10_000) return `${(num / 1_000).toFixed(1)}k`;
+  return num.toLocaleString();
+}
+
+function updateAttackBannerBadge() {
+  const live = state.attackData.live || {};
+  $('nav-attack-badge').classList.toggle('hidden', !live.underAttack);
+}
+
+function renderAttackAll() {
+  renderAttackLiveStats();
+  renderAttackRules();
+  renderAttackBlocked();
+  renderAttackChart();
+  renderAttackConsole();
+}
+
+function renderAttackLiveStats() {
+  const live = state.attackData.live || {};
+  const banner = $('atk-status-banner');
+  const underAtk = Boolean(live.underAttack);
+  banner.classList.toggle('attack', underAtk);
+  banner.classList.toggle('normal', !underAtk);
+  $('atk-status-title').textContent = underAtk
+    ? 'UNDER ATTACK — KERNEL MITIGATION ACTIVE'
+    : 'SHIELD ACTIVE — TRAFFIC NORMAL';
+  $('atk-driver-label').textContent = state.attackData.driver || 'mock';
+  $('atk-rule-count').textContent = live.protectedRuleCount ?? 0;
+
+  const d = live.dropsByType || {};
+  $('atk-cnt-syn').textContent = formatNum(d.SYN_FLOOD);
+  $('atk-cnt-udp').textContent = formatNum(d.UDP_FLOOD);
+  $('atk-cnt-conn').textContent = formatNum(d.CONN_FLOOD);
+  $('atk-cnt-rate').textContent = formatNum(d.RATE_LIMIT);
+  $('atk-cnt-inv').textContent = formatNum(d.INVALID_PKT);
+
+  $('atk-stat-live-pps').textContent = formatNum(live.livePps);
+  $('atk-stat-mbps').textContent = `${Number(live.rxMbps || 0).toFixed(2)} Mbps RX`;
+  $('atk-stat-drop-pps').textContent = formatNum(live.droppedPps);
+  $('atk-stat-total-drops').textContent = `${formatNum(live.totalDroppedPackets)} total dropped`;
+  $('atk-peak-range').textContent = state.attackRange;
+  $('atk-stat-peak-drop').textContent = formatNum(state.attackData.metrics?.rangePeakDrop ?? live.peakDropPps ?? 0);
+  $('atk-stat-alltime-peak').textContent = `All-time: ${formatNum(live.peakDropPps)} pps`;
+  $('atk-stat-blocked').textContent = formatNum(live.activeBlockedIps);
+  $('atk-stat-blocked-total').textContent = `${formatNum(live.totalBlockedHistory)} recorded`;
+}
+
+function renderAttackRules() {
+  const tbody = $('atk-rules-tbody');
+  const rules = state.attackData.rules || [];
+  if (rules.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">No protected ports yet. Click <strong>+ Add Port / Range</strong> to enable shield.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rules
+    .map((r) => `
+      <tr>
+        <td style="font-family:inherit;font-weight:600;">${escapeHtml(r.name)}</td>
+        <td>${escapeHtml(String(r.proto || 'both').toUpperCase())}</td>
+        <td><code>${escapeHtml(r.ports)}</code></td>
+        <td>${r.synLimit} / ${r.udpLimit} / ${r.ppsLimit} / ${r.connLimit}</td>
+        <td>${r.banSeconds}s</td>
+        <td><span class="state-badge ${r.enabled ? 'ACTIVE' : 'EXPIRED'}">${r.enabled ? 'ON' : 'OFF'}</span></td>
+        <td>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-ghost btn-sm" onclick="window.toggleAtkRule('${escapeHtml(r.id)}', ${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="btn btn-primary btn-sm" onclick="window.editAtkRule('${escapeHtml(r.id)}')">Edit</button>
+            <button class="btn btn-danger btn-sm" onclick="window.delAtkRule('${escapeHtml(r.id)}')">Delete</button>
+          </div>
+        </td>
+      </tr>
+    `)
+    .join('');
+}
+
+function renderAttackBlocked() {
+  const tbody = $('atk-blocked-tbody');
+  const q = ($('atk-blocked-search')?.value || '').trim().toLowerCase();
+  const list = (state.attackData.blockedIps || []).filter((b) => {
+    if (!q) return true;
+    const loc = `${b.geo?.country || ''} ${b.geo?.city || ''} ${b.geo?.isp || ''}`.toLowerCase();
+    return (
+      String(b.ip || '').toLowerCase().includes(q) ||
+      String(b.attackType || '').toLowerCase().includes(q) ||
+      String(b.reason || '').toLowerCase().includes(q) ||
+      loc.includes(q)
+    );
+  });
+
+  if (list.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">No blocked attacker IPs matching filter</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = list
+    .map((b) => {
+      const g = b.geo || {};
+      const parts = [g.countryCode ? `[${g.countryCode}]` : '', g.country || 'Unknown', g.city || ''].filter(Boolean).join(' ');
+      const ispLine = g.isp ? `<div class="muted small" style="font-family:inherit;">${escapeHtml(g.isp)}</div>` : '';
+      const when = b.blockedAt ? new Date(b.blockedAt).toLocaleString() : '-';
+      const statusBadge = !b.active
+        ? `<span class="state-badge EXPIRED">EXPIRED</span>`
+        : b.permanent
+          ? `<span class="state-badge PERM">PERM</span>`
+          : `<span class="state-badge ACTIVE">ACTIVE</span>`;
+      return `
+        <tr>
+          <td>${escapeHtml(b.ip)}</td>
+          <td style="font-family:inherit;"><div>${escapeHtml(parts)}</div>${ispLine}</td>
+          <td><span class="atk-type-badge ${escapeHtml(b.attackType)}">${escapeHtml(b.attackType)}</span></td>
+          <td style="font-family:inherit;font-size:12px;">${escapeHtml(b.reason || '-')}</td>
+          <td><code>${escapeHtml(b.portLabel || '-')}</code></td>
+          <td style="font-size:11px;">${escapeHtml(when)}</td>
+          <td>${statusBadge}</td>
+          <td>
+            ${b.active ? `<button class="btn btn-primary btn-sm" onclick="window.unblockAtkIp('${escapeHtml(b.id)}')">Unblock</button>` : '-'}
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+}
+
+function renderAttackConsole() {
+  const box = $('atk-console');
+  box.innerHTML = '';
+  (state.attackData.events || []).forEach(appendAttackConsoleLine);
+}
+
+function appendAttackConsoleLine(entry) {
+  const box = $('atk-console');
+  if (!box) return;
+  const d = new Date(entry.ts || Date.now());
+  const ts = d.toTimeString().slice(0, 8);
+  const div = document.createElement('div');
+  div.className = `log-line log-${escapeHtml(entry.level || 'INFO')}`;
+  div.innerHTML = `<span class="log-ts">[${ts}]</span><span class="log-tag">[${escapeHtml(entry.type || 'ATK')}]</span><span>${escapeHtml(entry.message)}</span>`;
+  box.appendChild(div);
+  while (box.children.length > 250) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+
+// =========================================================================
+// Custom Offline HTML5 Canvas Traffic & Drop Chart
+// =========================================================================
+function renderAttackChart() {
+  const canvas = $('atk-chart');
+  if (!canvas) return;
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.max(300, Math.floor(rect.width || 900));
+  const height = Math.max(180, Math.floor(rect.height || 270));
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const pts = state.attackData.metrics?.points || [];
+  const pad = { top: 20, right: 18, bottom: 32, left: 56 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  // Background grid
+  const maxVal = Math.max(10, ...pts.map((p) => Math.max(p.livePps || 0, p.dropPps || 0)));
+  const niceMax = Math.ceil(maxVal * 1.15);
+
+  ctx.strokeStyle = 'rgba(35, 45, 66, 0.7)';
+  ctx.lineWidth = 1;
+  ctx.font = '11px Consolas, monospace';
+  ctx.fillStyle = '#64748b';
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.top + (plotH * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotW, y);
+    ctx.stroke();
+    const val = Math.round(niceMax * (1 - i / 4));
+    ctx.textAlign = 'right';
+    ctx.fillText(formatNum(val), pad.left - 8, y + 4);
+  }
+
+  if (pts.length === 0) {
+    ctx.fillStyle = '#64748b';
+    ctx.textAlign = 'center';
+    ctx.font = '13px sans-serif';
+    ctx.fillText('Collecting live traffic samples...', pad.left + plotW / 2, pad.top + plotH / 2);
+    state.chartMeta = null;
+    return;
+  }
+
+  const xOf = (i) => (pts.length === 1 ? pad.left + plotW / 2 : pad.left + (plotW * i) / (pts.length - 1));
+  const yOf = (v) => pad.top + plotH - (Math.max(0, v) / niceMax) * plotH;
+
+  function drawSeries(getter, stroke, fillTop, fillBot) {
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = xOf(i);
+      const y = yOf(getter(p));
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.lineTo(xOf(pts.length - 1), pad.top + plotH);
+    ctx.lineTo(xOf(0), pad.top + plotH);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+    grad.addColorStop(0, fillTop);
+    grad.addColorStop(1, fillBot);
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+
+  drawSeries((p) => p.livePps || 0, '#06b6d4', 'rgba(6, 182, 212, 0.28)', 'rgba(6, 182, 212, 0.01)');
+  drawSeries((p) => p.dropPps || 0, '#ef4444', 'rgba(239, 68, 68, 0.34)', 'rgba(239, 68, 68, 0.02)');
+
+  // X-axis time labels
+  ctx.fillStyle = '#64748b';
+  ctx.textAlign = 'center';
+  ctx.font = '10px Consolas, monospace';
+  const labelCount = Math.min(6, pts.length);
+  for (let i = 0; i < labelCount; i++) {
+    const idx = Math.floor((i * (pts.length - 1)) / Math.max(1, labelCount - 1));
+    const d = new Date(pts[idx].ts);
+    const lbl = state.attackRange === '12h' || state.attackRange === '1d'
+      ? d.toTimeString().slice(0, 5)
+      : `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}h`;
+    ctx.fillText(lbl, xOf(idx), height - 10);
+  }
+
+  state.chartMeta = { pts, pad, plotW, plotH, width, height };
+}
+
+$('atk-chart').addEventListener('mousemove', (e) => {
+  const meta = state.chartMeta;
+  const tip = $('atk-chart-tooltip');
+  if (!meta || meta.pts.length === 0) {
+    tip.classList.add('hidden');
+    return;
+  }
+  const rect = $('atk-chart').getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const rel = (mx - meta.pad.left) / meta.plotW;
+  const idx = Math.max(0, Math.min(meta.pts.length - 1, Math.round(rel * (meta.pts.length - 1))));
+  const pt = meta.pts[idx];
+  tip.innerHTML =
+    `<div>${new Date(pt.ts).toLocaleString()}</div>` +
+    `<div style="color:#22d3ee;">Live : ${formatNum(pt.livePps)} pps (${Number(pt.rxMbps || 0).toFixed(2)} Mbps)</div>` +
+    `<div style="color:#f87171;">Drop : ${formatNum(pt.dropPps)} pps (peak ${formatNum(pt.peakDropPps || pt.dropPps)})</div>`;
+  tip.style.left = `${Math.min(meta.width - 220, Math.max(12, mx + 12))}px`;
+  tip.style.top = '16px';
+  tip.classList.remove('hidden');
+});
+
+$('atk-chart').addEventListener('mouseleave', () => $('atk-chart-tooltip').classList.add('hidden'));
+window.addEventListener('resize', () => { if (state.activeSection === 'attack') renderAttackChart(); });
+
+// Range tabs (12h, 1d, 7d, 14d, 30d)
+document.querySelectorAll('#atk-range-tabs .range-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#atk-range-tabs .range-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.attackRange = btn.dataset.range;
+    $('atk-peak-range').textContent = state.attackRange;
+    refreshAttackMetrics(true);
+  });
+});
+
+// Rules & Blocklist Handlers
+$('btn-open-rule-modal').addEventListener('click', () => {
+  $('atk-rule-modal-title').textContent = 'Add Protected Port / Range';
+  $('atk-rule-id').value = '';
+  $('form-atk-rule').reset();
+  openModal('modal-atk-rule');
+});
+
+$('form-atk-rule').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = $('atk-rule-id').value;
+  const payload = {
+    name: $('atk-rule-name').value.trim(),
+    proto: $('atk-rule-proto').value,
+    ports: $('atk-rule-ports').value.trim(),
+    synLimit: parseInt($('atk-rule-syn').value, 10),
+    udpLimit: parseInt($('atk-rule-udp').value, 10),
+    ppsLimit: parseInt($('atk-rule-pps').value, 10),
+    connLimit: parseInt($('atk-rule-conn').value, 10),
+    burst: parseInt($('atk-rule-burst').value, 10),
+    banSeconds: parseInt($('atk-rule-ban').value, 10),
+  };
+  if (id) {
+    await api(`/api/attack/rules/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) });
+  } else {
+    await api('/api/attack/rules', { method: 'POST', body: JSON.stringify(payload) });
+  }
+  closeModal('modal-atk-rule');
+  await loadAttackOverview();
+});
+
+window.editAtkRule = (ruleId) => {
+  const r = (state.attackData.rules || []).find((x) => x.id === ruleId);
+  if (!r) return;
+  $('atk-rule-modal-title').textContent = 'Edit Protected Port / Range';
+  $('atk-rule-id').value = r.id;
+  $('atk-rule-name').value = r.name || '';
+  $('atk-rule-proto').value = r.proto || 'both';
+  $('atk-rule-ports').value = r.ports || '';
+  $('atk-rule-syn').value = r.synLimit;
+  $('atk-rule-udp').value = r.udpLimit;
+  $('atk-rule-pps').value = r.ppsLimit;
+  $('atk-rule-conn').value = r.connLimit;
+  $('atk-rule-burst').value = r.burst;
+  $('atk-rule-ban').value = r.banSeconds;
+  openModal('modal-atk-rule');
+};
+
+window.toggleAtkRule = async (ruleId, enabled) => {
+  await api(`/api/attack/rules/${encodeURIComponent(ruleId)}`, { method: 'PUT', body: JSON.stringify({ enabled }) });
+  await loadAttackOverview();
+};
+
+window.delAtkRule = async (ruleId) => {
+  if (!confirm('Remove this protected port rule from kernel firewall?')) return;
+  await api(`/api/attack/rules/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
+  await loadAttackOverview();
+};
+
+$('btn-open-atk-block-modal').addEventListener('click', () => openModal('modal-atk-block'));
+$('form-atk-block').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  await api('/api/attack/block', {
+    method: 'POST',
+    body: JSON.stringify({
+      ip: $('atk-block-ip').value.trim(),
+      attackType: $('atk-block-type').value,
+      reason: $('atk-block-reason').value.trim(),
+      durationSeconds: parseInt($('atk-block-dur').value, 10) || 0,
+    }),
+  });
+  $('form-atk-block').reset();
+  closeModal('modal-atk-block');
+  await loadAttackOverview();
+});
+
+window.unblockAtkIp = async (blockId) => {
+  await api(`/api/attack/blocked/${encodeURIComponent(blockId)}`, { method: 'DELETE' });
+  await loadAttackOverview();
+};
+
+$('btn-atk-clear-expired').addEventListener('click', async () => {
+  await api('/api/attack/blocked/clear-expired', { method: 'POST' });
+  await loadAttackOverview();
+});
+
+$('atk-blocked-search').addEventListener('input', () => renderAttackBlocked());
+$('btn-clear-atk-console').addEventListener('click', () => { $('atk-console').innerHTML = ''; });
 
 boot();

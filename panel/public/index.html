@@ -38,7 +38,15 @@
         </div>
       </div>
 
-      <div class="sidebar-section">
+      <nav class="sidebar-nav">
+        <button id="nav-groups" class="nav-btn active">Proxy Groups</button>
+        <button id="nav-attack" class="nav-btn">
+          <span>Attack Protection</span>
+          <span id="nav-attack-badge" class="nav-badge hidden">ATTACK</span>
+        </button>
+      </nav>
+
+      <div id="sidebar-groups-section" class="sidebar-section">
         <div class="section-head">
           <span>GROUPS</span>
           <button id="btn-open-group-modal" class="btn-icon" title="Create Group">+</button>
@@ -161,6 +169,154 @@
             </div>
           </div>
           <div id="group-console" class="console-box"></div>
+        </section>
+      </div>
+
+      <!-- ================================================================ -->
+      <!-- DEDICATED ATTACK PROTECTION SECTION                              -->
+      <!-- ================================================================ -->
+      <div id="attack-view" class="hidden">
+        <header class="group-header">
+          <div>
+            <h2>Attack Protection</h2>
+            <p class="muted">Kernel-level L3/L4 DDoS shield — strictly scoped to your protected ports &amp; ranges only.</p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-open-atk-block-modal" class="btn btn-danger btn-sm">+ Block IP</button>
+            <button id="btn-open-rule-modal" class="btn btn-primary">+ Add Port / Range</button>
+          </div>
+        </header>
+
+        <!-- LIVE STATUS BANNER -->
+        <div id="atk-status-banner" class="atk-banner normal">
+          <div class="atk-banner-left">
+            <span class="atk-dot"></span>
+            <div>
+              <strong id="atk-status-title">SHIELD ACTIVE — TRAFFIC NORMAL</strong>
+              <div class="muted small" id="atk-status-sub">Kernel driver: <span id="atk-driver-label">auto</span> • Protecting <span id="atk-rule-count">0</span> port rule(s)</div>
+            </div>
+          </div>
+          <div class="atk-banner-right">
+            <span class="atk-pill">SYN: <strong id="atk-cnt-syn">0</strong></span>
+            <span class="atk-pill">UDP: <strong id="atk-cnt-udp">0</strong></span>
+            <span class="atk-pill">CONN: <strong id="atk-cnt-conn">0</strong></span>
+            <span class="atk-pill">RATE: <strong id="atk-cnt-rate">0</strong></span>
+            <span class="atk-pill">INV: <strong id="atk-cnt-inv">0</strong></span>
+          </div>
+        </div>
+
+        <!-- LIVE STATS -->
+        <section class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-label">Live Machine Packets/s</div>
+            <div class="stat-value cyan" id="atk-stat-live-pps">0</div>
+            <div class="stat-note" id="atk-stat-mbps">0.00 Mbps RX</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Dropped Packets/s (Live)</div>
+            <div class="stat-value danger" id="atk-stat-drop-pps">0</div>
+            <div class="stat-note" id="atk-stat-total-drops">0 total dropped</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Highest Drop Peak (<span id="atk-peak-range">12h</span>)</div>
+            <div class="stat-value amber" id="atk-stat-peak-drop">0</div>
+            <div class="stat-note" id="atk-stat-alltime-peak">All-time: 0 pps</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Blocked IPs (Active)</div>
+            <div class="stat-value" id="atk-stat-blocked">0</div>
+            <div class="stat-note" id="atk-stat-blocked-total">0 recorded</div>
+          </div>
+        </section>
+
+        <!-- TRAFFIC & DROP GRAPH -->
+        <section class="panel-card">
+          <div class="card-head graph-head">
+            <div>
+              <h3>Live Traffic &amp; Packet Drops Graph</h3>
+              <span class="muted small">Hover chart to inspect exact Packets/s &amp; Drops/s</span>
+            </div>
+            <div class="range-tabs" id="atk-range-tabs">
+              <button class="range-btn active" data-range="12h">12h</button>
+              <button class="range-btn" data-range="1d">1d</button>
+              <button class="range-btn" data-range="7d">7d</button>
+              <button class="range-btn" data-range="14d">14d</button>
+              <button class="range-btn" data-range="30d">30d</button>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="atk-chart" width="1100" height="270"></canvas>
+            <div id="atk-chart-tooltip" class="chart-tooltip hidden"></div>
+          </div>
+          <div class="chart-legend">
+            <span><i class="legend-dot live"></i> Live Machine Packets/s</span>
+            <span><i class="legend-dot drop"></i> Dropped Packets/s (Kernel)</span>
+          </div>
+        </section>
+
+        <!-- PROTECTED PORTS / RANGES -->
+        <section class="panel-card">
+          <div class="card-head">
+            <h3>Protected Ports &amp; Ranges</h3>
+            <span class="muted small">Shield ONLY filters these ports — all other server ports stay untouched</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Protocol</th>
+                  <th>Port / Range</th>
+                  <th>Limits (SYN / UDP / PPS / Conn)</th>
+                  <th>Ban Time</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="atk-rules-tbody">
+                <tr><td colspan="7" class="empty-cell">No protected ports yet. Click <strong>+ Add Port / Range</strong> to enable shield.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- BLOCKED IPS WITH LOCATION & ATTACK TYPE -->
+        <section class="panel-card">
+          <div class="card-head">
+            <h3>Blocked Attack IPs &amp; Locations</h3>
+            <div class="console-actions">
+              <input type="text" id="atk-blocked-search" class="inline-search" placeholder="Search IP, country, attack type..." />
+              <button id="btn-atk-clear-expired" class="btn btn-ghost btn-sm">Clear Expired</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>IP Address</th>
+                  <th>Location &amp; ISP</th>
+                  <th>Attack Type</th>
+                  <th>Reason</th>
+                  <th>Ports</th>
+                  <th>Blocked At</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="atk-blocked-tbody">
+                <tr><td colspan="8" class="empty-cell">No blocked attacker IPs yet</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- LIVE ATTACK CONSOLE -->
+        <section class="panel-card console-card">
+          <div class="card-head">
+            <h3>Live Attack Event Log</h3>
+            <button id="btn-clear-atk-console" class="btn btn-ghost btn-sm">Clear View</button>
+          </div>
+          <div id="atk-console" class="console-box"></div>
         </section>
       </div>
     </main>
@@ -292,6 +448,99 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close="modal-block">Cancel</button>
           <button type="submit" class="btn btn-danger">Block Permanently</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ADD/EDIT PROTECTED PORT RULE MODAL -->
+  <div id="modal-atk-rule" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="atk-rule-modal-title">Add Protected Port / Range</h3>
+        <button class="modal-close" data-close="modal-atk-rule">&times;</button>
+      </div>
+      <form id="form-atk-rule">
+        <input type="hidden" id="atk-rule-id" />
+        <label>Rule Name</label>
+        <input type="text" id="atk-rule-name" placeholder="e.g. Practice Proxy Shield" required />
+        <div class="form-row-2">
+          <div>
+            <label>Protocol</label>
+            <select id="atk-rule-proto">
+              <option value="both">TCP + UDP (Both)</option>
+              <option value="tcp">TCP Only</option>
+              <option value="udp">UDP Only</option>
+            </select>
+          </div>
+          <div>
+            <label>Port or Range (e.g. 25565 or 19132-19140)</label>
+            <input type="text" id="atk-rule-ports" placeholder="19132 or 19175-19190" required />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div>
+            <label>SYN Flood Limit (pkts/s per IP)</label>
+            <input type="number" id="atk-rule-syn" value="25" min="1" />
+          </div>
+          <div>
+            <label>UDP Flood Limit (pkts/s per IP)</label>
+            <input type="number" id="atk-rule-udp" value="120" min="1" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div>
+            <label>Max Packet Rate (pkts/s per IP)</label>
+            <input type="number" id="atk-rule-pps" value="200" min="1" />
+          </div>
+          <div>
+            <label>Max Concurrent TCP Conns / IP</label>
+            <input type="number" id="atk-rule-conn" value="12" min="1" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div>
+            <label>Burst Tolerance (packets)</label>
+            <input type="number" id="atk-rule-burst" value="40" min="1" />
+          </div>
+          <div>
+            <label>Auto-Ban Duration (seconds)</label>
+            <input type="number" id="atk-rule-ban" value="300" min="10" />
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="modal-atk-rule">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save &amp; Apply Kernel Rule</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MANUAL ATTACK IP BLOCK MODAL -->
+  <div id="modal-atk-block" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Block Attacker IP</h3>
+        <button class="modal-close" data-close="modal-atk-block">&times;</button>
+      </div>
+      <form id="form-atk-block">
+        <label>IP Address</label>
+        <input type="text" id="atk-block-ip" placeholder="e.g. 45.123.45.67" required />
+        <label>Attack Type</label>
+        <select id="atk-block-type">
+          <option value="MANUAL_BLOCK">MANUAL_BLOCK</option>
+          <option value="SYN_FLOOD">SYN_FLOOD</option>
+          <option value="UDP_FLOOD">UDP_FLOOD</option>
+          <option value="CONN_FLOOD">CONN_FLOOD</option>
+          <option value="BOT_ATTACK">BOT_ATTACK</option>
+        </select>
+        <label>Reason</label>
+        <input type="text" id="atk-block-reason" value="Blocked by admin from Attack Protection" />
+        <label>Duration (seconds, 0 = permanent)</label>
+        <input type="number" id="atk-block-dur" value="0" min="0" />
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="modal-atk-block">Cancel</button>
+          <button type="submit" class="btn btn-danger">Block IP on Kernel</button>
         </div>
       </form>
     </div>
