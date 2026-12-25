@@ -466,6 +466,23 @@ panelApp.delete('/api/attack/whitelist/:wlId', auth.requireAdmin, async (req, re
   res.json({ ok: true });
 });
 
+panelApp.post('/api/attack/whitelist-asn', auth.requireAdmin, async (req, res) => {
+  try {
+    const entry = await attackEngine.addWhitelistAsn(req.body || {});
+    broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+    res.status(201).json({ entry });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+panelApp.delete('/api/attack/whitelist-asn/:asnId', auth.requireAdmin, async (req, res) => {
+  const removed = await attackEngine.removeWhitelistAsn(req.params.asnId);
+  if (!removed) return res.status(404).json({ error: 'ASN whitelist entry not found' });
+  broadcast('attack_snapshot', attackEngine.getOverview('12h'));
+  res.json({ ok: true });
+});
+
 panelApp.post('/api/attack/block', auth.requireAdmin, async (req, res) => {
   try {
     const entry = await attackEngine.manualBlockIp(req.body || {});

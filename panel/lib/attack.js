@@ -1,6 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const https = require('https');
+const net = require('net');
 const { execFile } = require('child_process');
 const crypto = require('crypto');
 const config = require('./config');
@@ -82,13 +84,119 @@ function parsePortSpec(spec) {
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (ip === '127.0.0.1' || ip === '::1') return true;
-  if (ip.startsWith('10.') || ip.startsWith('192.168.')) return true;
+  if (ip.startsWith('127.') || ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true;
   if (ip.startsWith('172.')) {
     const s = parseInt(ip.split('.')[1], 10);
     if (s >= 16 && s <= 31) return true;
   }
+  const low = ip.toLowerCase();
+  if (low.startsWith('fc') || low.startsWith('fd') || low.startsWith('fe80:')) return true;
   return false;
 }
+
+function normalizeAsn(input) {
+  const m = String(input || '').trim().toUpperCase().match(/^(?:AS)?(\d{1,10})$/);
+  if (!m) return null;
+  const num = parseInt(m[1], 10);
+  if (!num || num <= 0 || num > 4294967295) return null;
+  return { num, label: `AS${num}` };
+}
+
+function isValidCidr(cidr) {
+  if (!cidr || typeof cidr !== 'string') return false;
+  const parts = cidr.trim().split('/');
+  if (parts.length !== 2) return false;
+  const family = net.isIP(parts[0]);
+  if (family === 0) return false;
+  const prefix = parseInt(parts[1], 10);
+  if (!Number.isInteger(prefix)) return false;
+  if (family === 4 && (prefix < 0 || prefix > 32)) return false;
+  if (family === 6 && (prefix < 0 || prefix > 128)) return false;
+  return true;
+}
+
+function fetchJsonHttps(url, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const mod = url.startsWith('https://') ? https : http;
+    const req = mod.get(url, { timeout: timeoutMs, headers: { 'User-Agent': 'ProxyTransferShield/1.0' } }, (res) => {
+      let buf = '';
+      res.on('data', (c) => { buf += c; });
+      res.on('end', () => {
+        try {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            resolve(JSON.parse(buf));
+          } else {
+            reject(new Error(`HTTP ${res.statusCode}`));
+          }
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('Request timed out'));
+    });
+  });
+}
+
+async function lookupAsnDetails(asnLabel, asnNum) {
+  let orgName = 'Unknown Organization';
+  const ipv4Prefixes = [];
+  const ipv6Prefixes = [];
+
+  // 1. RIPEstat official free API for org name (holder) & announced prefixes
+  try {
+    const overview = await fetchJsonHttps(`https://stat.ripe.net/data/as-overview/data.json?resource=${encodeURIComponent(asnLabel)}`, 8000);
+    if (overview?.data?.holder) {
+      orgName = String(overview.data.holder).trim();
+    }
+  } catch {
+    // Fallback to bgpview
+    try {
+      const bv = await fetchJsonHttps(`https://api.bgpview.io/asn/${asnNum}`, 8000);
+      if (bv?.data?.name || bv?.data?.description_short) {
+        orgName = [bv.data.name, bv.data.description_short].filter(Boolean).join(' - ');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  try {
+    const pfxData = await fetchJsonHttps(`https://stat.ripe.net/data/announced-prefixes/data.json?resource=${encodeURIComponent(asnLabel)}`, 12000);
+    const list = pfxData?.data?.prefixes || [];
+    const seen = new Set();
+    for (const item of list) {
+      const cidr = String(item?.prefix || '').trim();
+      if (!isValidCidr(cidr) || seen.has(cidr)) continue;
+      seen.add(cidr);
+      if (cidr.includes(':')) ipv6Prefixes.push(cidr);
+      else ipv4Prefixes.push(cidr);
+    }
+  } catch {
+    // Fallback to bgpview prefixes
+    try {
+      const bvPfx = await fetchJsonHttps(`https://api.bgpview.io/asn/${asnNum}/prefixes`, 12000);
+      for (const item of bvPfx?.data?.ipv4_prefixes || []) {
+        const cidr = String(item?.prefix || '').trim();
+        if (isValidCidr(cidr) && !ipv4Prefixes.includes(cidr)) ipv4Prefixes.push(cidr);
+      }
+      for (const item of bvPfx?.data?.ipv6_prefixes || []) {
+        const cidr = String(item?.prefix || '').trim();
+        if (isValidCidr(cidr) && !ipv6Prefixes.includes(cidr)) ipv6Prefixes.push(cidr);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { orgName, ipv4Prefixes, ipv6Prefixes };
+}
+
+const PRIVATE_V4_CIDRS = '{ 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }';
+const PRIVATE_V6_CIDRS = '{ ::1/128, fc00::/7, fe80::/10 }';
 
 function lookupGeoHttp(ip) {
   return new Promise((resolve) => {
@@ -157,8 +265,10 @@ class AttackProtectionEngine {
       rules: [],
       blockedIps: [], // { id, ip, attackType, reason, ruleName, portLabel, packets, blockedAt, expiresAt, active, geo }
       whitelistIps: [], // { id, ip, note, addedAt }
+      whitelistAsns: [], // { id, asn, num, orgName, ipv4Prefixes, ipv6Prefixes, ipv4Count, ipv6Count, addedAt }
     });
     if (!Array.isArray(this.state.whitelistIps)) this.state.whitelistIps = [];
+    if (!Array.isArray(this.state.whitelistAsns)) this.state.whitelistAsns = [];
     this.geoCache = safeReadJson(GEO_FILE, {});
     this.metrics = safeReadJson(METRICS_FILE, {
       minute: [], // last 24h (up to 1440 points): { ts, livePps, dropPps, rxMbps, peakDropPps, blockedCount }
@@ -265,20 +375,22 @@ class AttackProtectionEngine {
       await runCmd('nft', ['add', 'table', 'inet', this.table]);
     }
 
-    // Named sets for trusted whitelist (bypass), auto-banned & manually blocked IPs
-    for (const [name, type, flags] of [
-      ['atk_wl4', 'ipv4_addr', ''],
-      ['atk_wl6', 'ipv6_addr', ''],
-      ['atk_ban4', 'ipv4_addr', 'flags timeout;'],
-      ['atk_ban6', 'ipv6_addr', 'flags timeout;'],
-      ['atk_perm4', 'ipv4_addr', ''],
-      ['atk_perm6', 'ipv6_addr', ''],
-    ]) {
+    // Named sets for trusted whitelist (bypass), ASN CIDR bypass, auto-banned & manually blocked IPs
+    const setDefs = [
+      ['atk_wl4', ['{', 'type', 'ipv4_addr', ';', '}']],
+      ['atk_wl6', ['{', 'type', 'ipv6_addr', ';', '}']],
+      ['atk_asn4', ['{', 'type', 'ipv4_addr', ';', 'flags', 'interval', ';', 'auto-merge', ';', '}']],
+      ['atk_asn6', ['{', 'type', 'ipv6_addr', ';', 'flags', 'interval', ';', 'auto-merge', ';', '}']],
+      ['atk_ban4', ['{', 'type', 'ipv4_addr', ';', 'flags', 'timeout', ';', '}']],
+      ['atk_ban6', ['{', 'type', 'ipv6_addr', ';', 'flags', 'timeout', ';', '}']],
+      ['atk_perm4', ['{', 'type', 'ipv4_addr', ';', '}']],
+      ['atk_perm6', ['{', 'type', 'ipv6_addr', ';', '}']],
+    ];
+    for (const [name, tokens] of setDefs) {
       try {
         await runCmd('nft', ['list', 'set', 'inet', this.table, name]);
       } catch {
-        const body = flags ? `{ type ${type}; ${flags} }` : `{ type ${type}; }`;
-        await runCmd('nft', ['add', 'set', 'inet', this.table, name, ...body.split(' ')]);
+        await runCmd('nft', ['add', 'set', 'inet', this.table, name, ...tokens]);
       }
     }
 
@@ -355,9 +467,15 @@ class AttackProtectionEngine {
         const pSpec = r.nft; // e.g. "25565" or "19132-19140"
 
         if (doTcp) {
-          // 0. TRUSTED WHITELIST BYPASS (always accepted, never rate-limited or auto-banned!)
+          // 0. PRIVATE / LOCAL / DOCKER IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x) — NEVER blocked!
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip', 'saddr', PRIVATE_V4_CIDRS, 'counter', 'name', 'pass_pkts', 'accept']);
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip6', 'saddr', PRIVATE_V6_CIDRS, 'counter', 'name', 'pass_pkts', 'accept']);
+
+          // 0b. TRUSTED IP & ASN WHITELIST BYPASS (always accepted, never rate-limited or auto-banned!)
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip', 'saddr', '@atk_wl4', 'counter', 'name', 'pass_pkts', 'accept']);
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip6', 'saddr', '@atk_wl6', 'counter', 'name', 'pass_pkts', 'accept']);
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip', 'saddr', '@atk_asn4', 'counter', 'name', 'pass_pkts', 'accept']);
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip6', 'saddr', '@atk_asn6', 'counter', 'name', 'pass_pkts', 'accept']);
 
           // 1. Permanently / auto-banned IPs dropped ONLY on this port/range
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ip', 'saddr', '@atk_perm4', 'counter', 'name', 'ban_drop', 'drop']);
@@ -415,9 +533,15 @@ class AttackProtectionEngine {
         }
 
         if (doUdp) {
-          // 0. TRUSTED WHITELIST BYPASS (always accepted, never rate-limited or auto-banned!)
+          // 0. PRIVATE / LOCAL / DOCKER IPs — NEVER blocked!
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip', 'saddr', PRIVATE_V4_CIDRS, 'counter', 'name', 'pass_pkts', 'accept']);
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip6', 'saddr', PRIVATE_V6_CIDRS, 'counter', 'name', 'pass_pkts', 'accept']);
+
+          // 0b. TRUSTED IP & ASN WHITELIST BYPASS (always accepted, never rate-limited or auto-banned!)
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip', 'saddr', '@atk_wl4', 'counter', 'name', 'pass_pkts', 'accept']);
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip6', 'saddr', '@atk_wl6', 'counter', 'name', 'pass_pkts', 'accept']);
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip', 'saddr', '@atk_asn4', 'counter', 'name', 'pass_pkts', 'accept']);
+          await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip6', 'saddr', '@atk_asn6', 'counter', 'name', 'pass_pkts', 'accept']);
 
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip', 'saddr', '@atk_perm4', 'counter', 'name', 'ban_drop', 'drop']);
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip6', 'saddr', '@atk_perm6', 'counter', 'name', 'ban_drop', 'drop']);
@@ -462,11 +586,38 @@ class AttackProtectionEngine {
       if (w.ip) await this.kernelWhitelistAdd(w.ip).catch(() => {});
     }
 
+    // Re-apply trusted ASN CIDR prefixes in kernel bypass sets
+    await this.kernelRebuildAsnSets().catch(() => {});
+
     // Re-apply permanent manual blocks in kernel set
     for (const b of this.state.blockedIps) {
-      if (b.active && b.permanent && b.ip && !this.isWhitelistedIp(b.ip)) {
+      if (b.active && b.permanent && b.ip && !this.isWhitelistedIp(b.ip) && !isPrivateIp(b.ip)) {
         await this.kernelBanIp(b.ip, 0).catch(() => {});
       }
+    }
+  }
+
+  async kernelRebuildAsnSets() {
+    if (this.driver !== 'nftables') return;
+    await runCmd('nft', ['flush', 'set', 'inet', this.table, 'atk_asn4']).catch(() => {});
+    await runCmd('nft', ['flush', 'set', 'inet', this.table, 'atk_asn6']).catch(() => {});
+
+    const allV4 = new Set();
+    const allV6 = new Set();
+    for (const a of this.state.whitelistAsns) {
+      for (const p of a.ipv4Prefixes || []) if (isValidCidr(p)) allV4.add(p);
+      for (const p of a.ipv6Prefixes || []) if (isValidCidr(p)) allV6.add(p);
+    }
+
+    const v4Arr = Array.from(allV4);
+    const v6Arr = Array.from(allV6);
+    for (let i = 0; i < v4Arr.length; i += 100) {
+      const chunk = v4Arr.slice(i, i + 100);
+      await runCmd('nft', ['add', 'element', 'inet', this.table, 'atk_asn4', `{ ${chunk.join(', ')} }`]).catch(() => {});
+    }
+    for (let i = 0; i < v6Arr.length; i += 100) {
+      const chunk = v6Arr.slice(i, i + 100);
+      await runCmd('nft', ['add', 'element', 'inet', this.table, 'atk_asn6', `{ ${chunk.join(', ')} }`]).catch(() => {});
     }
   }
 
@@ -837,10 +988,89 @@ class AttackProtectionEngine {
       ...this.getLiveSummary(),
       rules: this.state.rules,
       whitelistIps: this.state.whitelistIps,
+      whitelistAsns: this.state.whitelistAsns.map((a) => ({
+        id: a.id,
+        asn: a.asn,
+        num: a.num,
+        orgName: a.orgName,
+        ipv4Count: a.ipv4Count ?? (a.ipv4Prefixes || []).length,
+        ipv6Count: a.ipv6Count ?? (a.ipv6Prefixes || []).length,
+        addedAt: a.addedAt,
+      })),
       blockedIps: this.state.blockedIps.slice(0, 300),
       metrics: this.getMetricsForRange(range),
       events: this.events.slice(-150),
     };
+  }
+
+  // Trusted ASN Whitelist CRUD (whitelist entire ASN + show company name)
+  async addWhitelistAsn({ asn }) {
+    const parsed = normalizeAsn(asn);
+    if (!parsed) throw new Error('Invalid ASN (use format like AS13335 or 13335)');
+
+    const { orgName, ipv4Prefixes, ipv6Prefixes } = await lookupAsnDetails(parsed.label, parsed.num);
+    if (ipv4Prefixes.length === 0 && ipv6Prefixes.length === 0 && orgName === 'Unknown Organization') {
+      throw new Error(`Could not resolve ${parsed.label} — check ASN number or internet access`);
+    }
+
+    let entry = this.state.whitelistAsns.find((a) => a.asn === parsed.label);
+    if (entry) {
+      entry.orgName = orgName;
+      entry.ipv4Prefixes = ipv4Prefixes;
+      entry.ipv6Prefixes = ipv6Prefixes;
+      entry.ipv4Count = ipv4Prefixes.length;
+      entry.ipv6Count = ipv6Prefixes.length;
+      entry.addedAt = Date.now();
+    } else {
+      entry = {
+        id: `asn_${crypto.randomBytes(5).toString('hex')}`,
+        asn: parsed.label,
+        num: parsed.num,
+        orgName,
+        ipv4Prefixes,
+        ipv6Prefixes,
+        ipv4Count: ipv4Prefixes.length,
+        ipv6Count: ipv6Prefixes.length,
+        addedAt: Date.now(),
+      };
+      this.state.whitelistAsns.unshift(entry);
+    }
+
+    // Auto-unban any currently blocked IP whose cached geo matches this ASN
+    for (const b of this.state.blockedIps) {
+      if (b.active && b.geo?.as && String(b.geo.as).toUpperCase().startsWith(parsed.label + ' ')) {
+        b.active = false;
+        this.seenBanIps.delete(b.ip);
+        await this.kernelUnbanIp(b.ip).catch(() => {});
+      }
+    }
+
+    await this.kernelRebuildAsnSets();
+    safeWriteJson(STATE_FILE, this.state);
+    this.addEvent(
+      'SUCCESS',
+      'ASN_WHITELIST',
+      `WHITELISTED ${entry.asn} (${entry.orgName}) — ${entry.ipv4Count} IPv4 + ${entry.ipv6Count} IPv6 prefixes [${this.driver}]`
+    );
+    return {
+      id: entry.id,
+      asn: entry.asn,
+      num: entry.num,
+      orgName: entry.orgName,
+      ipv4Count: entry.ipv4Count,
+      ipv6Count: entry.ipv6Count,
+      addedAt: entry.addedAt,
+    };
+  }
+
+  async removeWhitelistAsn(asnId) {
+    const idx = this.state.whitelistAsns.findIndex((a) => a.id === asnId);
+    if (idx === -1) return null;
+    const [removed] = this.state.whitelistAsns.splice(idx, 1);
+    await this.kernelRebuildAsnSets();
+    safeWriteJson(STATE_FILE, this.state);
+    this.addEvent('WARN', 'ASN_WHITELIST', `Removed ${removed.asn} (${removed.orgName}) from ASN whitelist`);
+    return removed;
   }
 
   // Trusted Whitelist CRUD (bypass ALL rate limits / auto-bans)
@@ -948,6 +1178,9 @@ class AttackProtectionEngine {
   async manualBlockIp({ ip, attackType, reason, durationSeconds }) {
     const norm = normalizeIp(ip);
     if (!norm) throw new Error('Invalid IP address');
+    if (isPrivateIp(norm.ip)) {
+      throw new Error(`IP ${norm.ip} is a private/local/Docker IP and is always protected from blocking`);
+    }
     if (this.isWhitelistedIp(norm.ip)) {
       throw new Error(`IP ${norm.ip} is in Trusted Whitelist — remove it from whitelist first`);
     }

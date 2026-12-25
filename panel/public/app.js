@@ -8,7 +8,7 @@ const state = {
   currentSecretObj: null,
   activeSection: 'groups', // 'groups' | 'attack'
   attackRange: '12h',
-  attackData: { driver: 'mock', live: {}, rules: [], whitelistIps: [], blockedIps: [], metrics: { points: [], rangePeakDrop: 0 }, events: [] },
+  attackData: { driver: 'mock', live: {}, rules: [], whitelistIps: [], whitelistAsns: [], blockedIps: [], metrics: { points: [], rangePeakDrop: 0 }, events: [] },
   chartMeta: null,
 };
 
@@ -630,9 +630,36 @@ function renderAttackAll() {
   renderAttackLiveStats();
   renderAttackRules();
   renderAttackWhitelist();
+  renderAttackAsns();
   renderAttackBlocked();
   renderAttackChart();
   renderAttackConsole();
+}
+
+function renderAttackAsns() {
+  const tbody = $('atk-asn-tbody');
+  if (!tbody) return;
+  const list = state.attackData.whitelistAsns || [];
+  if (list.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">No whitelisted ASNs yet. Click <strong>+ Whitelist ASN</strong> to whitelist an entire company/ISP.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = list
+    .map((a) => `
+      <tr>
+        <td><code>${escapeHtml(a.asn)}</code></td>
+        <td style="font-family:inherit;font-weight:600;">${escapeHtml(a.orgName || 'Unknown Organization')}</td>
+        <td>${formatNum(a.ipv4Count || 0)} IPv4 • ${formatNum(a.ipv6Count || 0)} IPv6</td>
+        <td style="font-size:11px;">${a.addedAt ? escapeHtml(new Date(a.addedAt).toLocaleString()) : '-'}</td>
+        <td>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-ghost btn-sm" onclick="window.refreshAtkAsn('${escapeHtml(a.asn)}')">Refresh</button>
+            <button class="btn btn-danger btn-sm" onclick="window.removeAtkAsn('${escapeHtml(a.id)}')">Remove</button>
+          </div>
+        </td>
+      </tr>
+    `)
+    .join('');
 }
 
 function renderAttackWhitelist() {
@@ -980,6 +1007,49 @@ window.toggleAtkRule = async (ruleId, enabled) => {
 window.delAtkRule = async (ruleId) => {
   if (!confirm('Remove this protected port rule from kernel firewall?')) return;
   await api(`/api/attack/rules/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
+  await loadAttackOverview();
+};
+
+$('btn-open-atk-asn-modal').addEventListener('click', () => {
+  $('atk-asn-error').classList.add('hidden');
+  openModal('modal-atk-asn');
+});
+
+$('form-atk-asn').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errBox = $('atk-asn-error');
+  const btn = $('btn-submit-atk-asn');
+  errBox.classList.add('hidden');
+  btn.disabled = true;
+  btn.textContent = 'Looking up ASN...';
+  try {
+    await api('/api/attack/whitelist-asn', {
+      method: 'POST',
+      body: JSON.stringify({ asn: $('atk-asn-input').value.trim() }),
+    });
+    $('form-atk-asn').reset();
+    closeModal('modal-atk-asn');
+    await loadAttackOverview();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Lookup & Whitelist ASN';
+  }
+});
+
+window.refreshAtkAsn = async (asn) => {
+  await api('/api/attack/whitelist-asn', {
+    method: 'POST',
+    body: JSON.stringify({ asn }),
+  });
+  await loadAttackOverview();
+};
+
+window.removeAtkAsn = async (asnId) => {
+  if (!confirm('Remove this entire ASN from kernel whitelist?')) return;
+  await api(`/api/attack/whitelist-asn/${encodeURIComponent(asnId)}`, { method: 'DELETE' });
   await loadAttackOverview();
 };
 
