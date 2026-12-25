@@ -587,16 +587,30 @@ class AttackProtectionEngine {
 
       // 3. Detect newly auto-banned IPs from @atk_ban4 / @atk_ban6
       try {
-        const dominantType = Object.entries(typeDelta).sort((a, b) => b[1] - a[1])[0]?.[0] || 'RATE_LIMIT';
+        // ONLY consider counters that actually trigger @atk_ban4/@atk_ban6 additions
+        // (never mislabel as INVALID_PKT or BAN_DROP!)
+        const banTriggers = ['SYN_FLOOD', 'UDP_FLOOD', 'CONN_FLOOD', 'RATE_LIMIT']
+          .filter((k) => (typeDelta[k] || 0) > 0)
+          .sort((a, b) => (typeDelta[b] || 0) - (typeDelta[a] || 0));
+        const dominantType = banTriggers[0] || 'RATE_LIMIT';
         const reasonMap = {
           SYN_FLOOD: 'Exceeded TCP SYN flood limit on protected port',
           UDP_FLOOD: 'Exceeded UDP flood limit on protected port',
           CONN_FLOOD: 'Exceeded max concurrent TCP connections per IP',
           RATE_LIMIT: 'Exceeded per-IP packet rate limit',
-          INVALID_PKT: 'Malformed / invalid TCP packet flood',
-          BAN_DROP: 'Auto-blocked repeat flood source',
         };
-        const activeRuleLabels = this.state.rules.filter((r) => r.enabled).map((r) => r.ports).join(', ') || '-';
+        const enabledRules = this.state.rules.filter((r) => r.enabled);
+        const firstRule = enabledRules[0] || null;
+        const limitLabelMap = {
+          SYN_FLOOD: firstRule ? `> ${firstRule.synLimit} syn/s` : 'SYN limit',
+          UDP_FLOOD: firstRule ? `> ${firstRule.udpLimit} udp/s` : 'UDP limit',
+          CONN_FLOOD: firstRule ? `> ${firstRule.connLimit} conns` : 'Conn limit',
+          RATE_LIMIT: firstRule ? `> ${firstRule.ppsLimit} pps` : 'PPS limit',
+        };
+        const activeRuleLabels = enabledRules.map((r) => r.ports).join(', ') || '-';
+        const triggerPackets = typeDelta[dominantType] || 0;
+        const ppsAtBlock = Math.round(triggerPackets / dt);
+        const limitLabel = limitLabelMap[dominantType] || '';
         const currentKernelIps = new Set();
 
         for (const setName of ['atk_ban4', 'atk_ban6']) {
@@ -619,7 +633,9 @@ class AttackProtectionEngine {
                   attackType: dominantType,
                   reason: reasonMap[dominantType] || 'Kernel rate limit triggered',
                   portLabel: activeRuleLabels,
-                  packets: typeDelta[dominantType] || 0,
+                  packets: triggerPackets,
+                  ppsAtBlock,
+                  limitLabel,
                   blockedAt: now,
                   expiresAt: now + 300 * 1000,
                   permanent: false,
@@ -628,7 +644,11 @@ class AttackProtectionEngine {
                 };
                 this.state.blockedIps.unshift(entry);
                 if (this.state.blockedIps.length > 500) this.state.blockedIps.length = 500;
-                this.addEvent('ERROR', dominantType, `KERNEL BLOCK ${norm.ip} (${entry.geo.country || 'Resolving...'}) — ${entry.reason} [ports: ${activeRuleLabels}]`);
+                this.addEvent(
+                  'ERROR',
+                  dominantType,
+                  `KERNEL BLOCK ${norm.ip} (${entry.geo.country || 'Resolving...'}) — ${entry.reason} | ${triggerPackets} pkts (~${ppsAtBlock} pps, limit ${limitLabel}) [ports: ${activeRuleLabels}]`
+                );
                 this.resolveGeoAsync(entry.ip);
               }
             }

@@ -730,7 +730,7 @@ function renderAttackBlocked() {
   });
 
   if (list.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">No blocked attacker IPs matching filter</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">No blocked attacker IPs matching filter</td></tr>`;
     return;
   }
 
@@ -740,6 +740,15 @@ function renderAttackBlocked() {
       const parts = [g.countryCode ? `[${g.countryCode}]` : '', g.country || 'Unknown', g.city || ''].filter(Boolean).join(' ');
       const ispLine = g.isp ? `<div class="muted small" style="font-family:inherit;">${escapeHtml(g.isp)}</div>` : '';
       const when = b.blockedAt ? new Date(b.blockedAt).toLocaleString() : '-';
+      const pktsNum = Number(b.packets || 0);
+      const ppsNum = Number(b.ppsAtBlock || 0);
+      const pktMain = pktsNum > 0 ? `${formatNum(pktsNum)} pkts` : (b.attackType === 'MANUAL_BLOCK' ? 'Manual' : '-');
+      const pktSubParts = [];
+      if (ppsNum > 0) pktSubParts.push(`~${formatNum(ppsNum)} pps`);
+      if (b.limitLabel) pktSubParts.push(`limit: ${b.limitLabel}`);
+      const pktSub = pktSubParts.length > 0
+        ? `<div class="muted small" style="font-family:inherit;">${escapeHtml(pktSubParts.join(' • '))}</div>`
+        : '';
       const statusBadge = !b.active
         ? `<span class="state-badge EXPIRED">EXPIRED</span>`
         : b.permanent
@@ -750,6 +759,7 @@ function renderAttackBlocked() {
           <td>${escapeHtml(b.ip)}</td>
           <td style="font-family:inherit;"><div>${escapeHtml(parts)}</div>${ispLine}</td>
           <td><span class="atk-type-badge ${escapeHtml(b.attackType)}">${escapeHtml(b.attackType)}</span></td>
+          <td><div><strong>${escapeHtml(pktMain)}</strong></div>${pktSub}</td>
           <td style="font-family:inherit;font-size:12px;">${escapeHtml(b.reason || '-')}</td>
           <td><code>${escapeHtml(b.portLabel || '-')}</code></td>
           <td style="font-size:11px;">${escapeHtml(when)}</td>
