@@ -486,7 +486,7 @@ class AttackProtectionEngine {
           // 2. Invalid / malformed TCP packets
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'tcp', 'dport', pSpec, 'ct', 'state', 'invalid', 'counter', 'name', 'invalid_drop', 'drop']);
 
-          // 3. Per-IP concurrent connection limit (TCP exhaustion / slowloris)
+          // 3. Per-IP concurrent connection limit (TCP exhaustion / slowloris) — real attack, auto-ban
           await runCmd('nft', [
             'add', 'rule', 'inet', this.table, chainName,
             'tcp', 'dport', pSpec, 'ct', 'state', 'new',
@@ -494,7 +494,6 @@ class AttackProtectionEngine {
             'add', '@atk_ban4', '{', 'ip', 'saddr', 'timeout', banTo, '}',
             'counter', 'name', 'conn_drop', 'drop',
           ]).catch(async () => {
-            // Fallback syntax for newer nftables (without meter keyword)
             await runCmd('nft', [
               'add', 'rule', 'inet', this.table, chainName,
               'tcp', 'dport', pSpec, 'ct', 'state', 'new',
@@ -504,7 +503,7 @@ class AttackProtectionEngine {
             ]).catch(() => {});
           });
 
-          // 4. Per-IP TCP SYN flood protection
+          // 4. Per-IP TCP SYN flood protection (new connections only) — real attack, auto-ban
           await runCmd('nft', [
             'add', 'rule', 'inet', this.table, chainName,
             'tcp', 'dport', pSpec, 'tcp', 'flags', '&', '(fin|syn|rst|ack)', '==', 'syn',
@@ -520,12 +519,22 @@ class AttackProtectionEngine {
             ]).catch(() => {});
           });
 
-          // 5. Per-IP overall TCP packet rate limit
+          // 5a. HARD TCP Flood auto-ban at 3x ppsLimit (prevents false-banning Jio/Airtel/Vi 4G/5G ACK bursts!)
+          const hardPps = ppsLimit * 3;
+          const hardBurst = Math.max(250, burst * 4);
+          await runCmd('nft', [
+            'add', 'rule', 'inet', this.table, chainName,
+            'tcp', 'dport', pSpec,
+            'meter', `rmb4_${sanitizeId(rule.id)}_${r.start}`, '{', 'ip', 'saddr', 'limit', 'rate', 'over', `${hardPps}/second`, 'burst', String(hardBurst), 'packets', '}',
+            'add', '@atk_ban4', '{', 'ip', 'saddr', 'timeout', banTo, '}',
+            'counter', 'name', 'rate_drop', 'drop',
+          ]).catch(() => {});
+
+          // 5b. Soft TCP rate-shape at ppsLimit: drop excess packets WITHOUT banning legit mobile micro-bursts
           await runCmd('nft', [
             'add', 'rule', 'inet', this.table, chainName,
             'tcp', 'dport', pSpec,
             'meter', `rm4_${sanitizeId(rule.id)}_${r.start}`, '{', 'ip', 'saddr', 'limit', 'rate', 'over', `${ppsLimit}/second`, 'burst', String(burst * 2), 'packets', '}',
-            'add', '@atk_ban4', '{', 'ip', 'saddr', 'timeout', banTo, '}',
             'counter', 'name', 'rate_drop', 'drop',
           ]).catch(() => {});
 
@@ -548,12 +557,21 @@ class AttackProtectionEngine {
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip', 'saddr', '@atk_ban4', 'counter', 'name', 'ban_drop', 'drop']);
           await runCmd('nft', ['add', 'rule', 'inet', this.table, chainName, 'udp', 'dport', pSpec, 'ip6', 'saddr', '@atk_ban6', 'counter', 'name', 'ban_drop', 'drop']);
 
-          // Per-IP UDP flood protection (RakNet / amplification / Geyser flood)
+          // Per-IP UDP flood protection: hard auto-ban at 2x udpLimit, soft drop excess at udpLimit
+          const hardUdp = udpLimit * 2;
+          const hardUdpBurst = Math.max(250, burst * 4);
+          await runCmd('nft', [
+            'add', 'rule', 'inet', this.table, chainName,
+            'udp', 'dport', pSpec,
+            'meter', `umb4_${sanitizeId(rule.id)}_${r.start}`, '{', 'ip', 'saddr', 'limit', 'rate', 'over', `${hardUdp}/second`, 'burst', String(hardUdpBurst), 'packets', '}',
+            'add', '@atk_ban4', '{', 'ip', 'saddr', 'timeout', banTo, '}',
+            'counter', 'name', 'udp_drop', 'drop',
+          ]).catch(() => {});
+
           await runCmd('nft', [
             'add', 'rule', 'inet', this.table, chainName,
             'udp', 'dport', pSpec,
             'meter', `um4_${sanitizeId(rule.id)}_${r.start}`, '{', 'ip', 'saddr', 'limit', 'rate', 'over', `${udpLimit}/second`, 'burst', String(burst * 2), 'packets', '}',
-            'add', '@atk_ban4', '{', 'ip', 'saddr', 'timeout', banTo, '}',
             'counter', 'name', 'udp_drop', 'drop',
           ]).catch(async () => {
             await runCmd('nft', [
@@ -754,10 +772,11 @@ class AttackProtectionEngine {
         const firstRule = enabledRules[0] || null;
         const limitLabelMap = {
           SYN_FLOOD: firstRule ? `> ${firstRule.synLimit} syn/s` : 'SYN limit',
-          UDP_FLOOD: firstRule ? `> ${firstRule.udpLimit} udp/s` : 'UDP limit',
+          UDP_FLOOD: firstRule ? `> ${firstRule.udpLimit * 2} udp/s (hard ban)` : 'UDP limit',
           CONN_FLOOD: firstRule ? `> ${firstRule.connLimit} conns` : 'Conn limit',
-          RATE_LIMIT: firstRule ? `> ${firstRule.ppsLimit} pps` : 'PPS limit',
+          RATE_LIMIT: firstRule ? `> ${firstRule.ppsLimit * 3} pps (hard ban)` : 'PPS limit',
         };
+        const ruleBanMs = (firstRule ? Math.min(4000000, Math.max(10, parseInt(firstRule.banSeconds, 10) || 300)) : 300) * 1000;
         const activeRuleLabels = enabledRules.map((r) => r.ports).join(', ') || '-';
         const triggerPackets = typeDelta[dominantType] || 0;
         const ppsAtBlock = Math.round(triggerPackets / dt);
@@ -788,7 +807,7 @@ class AttackProtectionEngine {
                   ppsAtBlock,
                   limitLabel,
                   blockedAt: now,
-                  expiresAt: now + 300 * 1000,
+                  expiresAt: now + ruleBanMs,
                   permanent: false,
                   active: true,
                   geo: this.getCachedGeo(norm.ip),
